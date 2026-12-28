@@ -29,7 +29,7 @@ import urllib.parse
 import urllib.request
 import wave
 import xml.etree.ElementTree as ET
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 
 import numpy as np
 
@@ -149,7 +149,7 @@ def discover(args, seen):
             return ch["handle"], []
         rows = []
         for v in feed:
-            if v["shorts"] or v["id"] in seen or v["id"] not in durs:
+            if v["shorts"] or v["id"] not in durs:
                 continue
             dur = durs[v["id"]]
             if dur < 240 or dur > args.max_video_minutes * 60:
@@ -160,7 +160,8 @@ def discover(args, seen):
                 continue
             if pub < oldest:
                 continue
-            rows.append(dict(v, handle=ch["handle"], duration=dur, date=pub))
+            rows.append(dict(v, handle=ch["handle"], duration=dur, date=pub,
+                             seen=v["id"] in seen, seen_day=seen.get(v["id"], "")))
         return ch["handle"], rows
 
     with ThreadPoolExecutor(max_workers=6) as ex:
@@ -179,6 +180,8 @@ def discover(args, seen):
             pool = [v for v in cands.get(h, []) if v["id"] not in used_ids]
             if not pool:
                 continue
+            # new videos first; reuse old ones only when a channel has no new ones
+            pool.sort(key=lambda v: (v["seen"], v.get("seen_day", "")))
             v = pool[0]
             if total_s + v["duration"] > limit_s and picked:
                 continue
@@ -199,34 +202,132 @@ def discover(args, seen):
 
 
 # ------------------------------------------------------------------- download
+PROXY_URLS = [
+    "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
+    "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
+    "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt",
+]
+_PROXIES = None
+
+
+def load_proxies():
+    """Public HTTP proxies: env YT_PROXY, proxies.txt, then fresh public lists."""
+    global _PROXIES
+    if _PROXIES is not None:
+        return _PROXIES
+    out = []
+    for p in re.split(r"[,\s]+", os.environ.get("YT_PROXY", "")):
+        if p:
+            out.append(p)
+    local = os.path.join(ROOT, "proxies.txt")
+    if os.path.exists(local):
+        with open(local) as f:
+            out += [l.strip() for l in f if l.strip() and not l.startswith("#")]
+    for url in PROXY_URLS:
+        try:
+            raw = http_get(url, timeout=15).decode("utf-8", "replace")
+            out += [l.strip() for l in raw.splitlines() if l.strip() and not l.startswith("#")]
+        except Exception:  # noqa: BLE001
+            pass
+    seen, res = set(), []
+    for p in out:
+        p = p.replace("https://", "").replace("http://", "").strip().strip("/")
+        if p and ":" in p and p not in seen:
+            seen.add(p)
+            res.append(p)
+    _PROXIES = res
+    print("proxy pool: %d" % len(res), flush=True)
+    return res
+
+
+def _download_once(video, folder, dest, proxy, cookies, timeout):
+    tmp = dest + ".part.mp4"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    cmd = [YTDLP, "--no-playlist", "--no-warnings", "--newline",
+           "--retries", "2", "--fragment-retries", "3", "--socket-timeout", "15",
+           "--js-runtimes", "node", "--concurrent-fragments", "4",
+           "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b",
+           "--merge-output-format", "mp4", "-o", tmp,
+           "https://www.youtube.com/watch?v=" + video["id"]]
+    if proxy:
+        cmd[1:1] = ["--proxy", proxy if "://" in proxy else "http://" + proxy]
+    if cookies:
+        cmd[1:1] = ["--cookies", cookies]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        return False, "timeout after %ds" % timeout
+    if p.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 200000:
+        os.replace(tmp, dest)
+        return True, ""
+    err = (p.stderr or p.stdout or "").strip().splitlines()
+    err = err[-1] if err else "yt-dlp failed"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    return False, err
+
+
+def _proxy_ok(proxy, video_id, timeout=8):
+    """Quick check: can this proxy read YouTube metadata for the video?"""
+    cmd = [YTDLP, "--proxy", proxy if "://" in proxy else "http://" + proxy,
+           "--js-runtimes", "node", "--skip-download", "--no-warnings", "--print", "%(id)s",
+           "https://www.youtube.com/watch?v=" + video_id]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode == 0 and video_id in (p.stdout or "")
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def working_proxies(video_id, want=3, limit=40):
+    """Check proxies in parallel and return the first few that work."""
+    pool = load_proxies()[:limit]
+    good = []
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        futs = {ex.submit(_proxy_ok, px, video_id, 35): px for px in pool}
+        try:
+            for fut in as_completed(futs, timeout=55):
+                if not fut.cancelled() and fut.exception() is None and fut.result():
+                    good.append(futs[fut])
+                    if len(good) >= want:
+                        break
+        except Exception:  # noqa: BLE001
+            pass
+        for f in futs:
+            f.cancel()
+    return good
+
+
 def download(video, work, proxy, cookies):
     folder = os.path.join(work, "src")
     os.makedirs(folder, exist_ok=True)
     dest = os.path.join(folder, video["id"] + ".mp4")
     if os.path.exists(dest) and os.path.getsize(dest) > 200000:
         return dest
-    tmp = os.path.join(folder, video["id"] + ".part.mp4")
-    cmd = [YTDLP, "--no-playlist", "--no-warnings", "--newline",
-           "--retries", "5", "--fragment-retries", "5", "--socket-timeout", "20",
-           "--js-runtimes", "node", "--concurrent-fragments", "4",
-           "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b",
-           "--merge-output-format", "mp4", "-o", tmp,
-           "https://www.youtube.com/watch?v=" + video["id"]]
-    if proxy:
-        cmd[1:1] = ["-x", proxy]
-    if cookies:
-        cmd[1:1] = ["--cookies", cookies]
     err = ""
     for attempt in range(2):
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
-        if p.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 200000:
-            os.replace(tmp, dest)
+        ok, err = _download_once(video, folder, dest, proxy, cookies, 1800)
+        if ok:
             return dest
-        err = (p.stderr or p.stdout or "").strip().splitlines()
-        err = err[-1] if err else "yt-dlp failed"
-        if os.path.exists(tmp):
-            os.remove(tmp)
         time.sleep(3)
+    # Restricted Mode is on for the burner account and cannot be turned off.
+    # YouTube applies that filter to the account cookies, not to anonymous
+    # requests, so retry without cookies: first direct, then via public proxies.
+    low = (err or "").lower()
+    if cookies or "restrict" in low or "bot" in low or "unavailable" in low:
+        print("retry %s without cookies: %s" % (video["id"], (err or "")[-120:]), flush=True)
+        ok, e2 = _download_once(video, folder, dest, None, None, 900)
+        if ok:
+            return dest
+        for px in working_proxies(video["id"]):
+            ok, e2 = _download_once(video, folder, dest, px, None, 1800)
+            if ok:
+                print("  %s downloaded via proxy %s" % (video["id"], px), flush=True)
+                return dest
+        err = (err + " | proxy fallback: " + str(e2 or "no proxy worked"))[:400]
     raise RuntimeError("download failed for %s: %s" % (video["id"], err))
 
 
@@ -574,7 +675,7 @@ def main():
     ap.add_argument("--max-per-channel", type=int, default=3)
     ap.add_argument("--max-source-minutes", type=float, default=420)
     ap.add_argument("--max-video-minutes", type=float, default=40)
-    ap.add_argument("--max-age-days", type=int, default=14)
+    ap.add_argument("--max-age-days", type=int, default=30)
     ap.add_argument("--max-per-video", type=int, default=14, help="moments kept per source video")
     ap.add_argument("--max-per-channel-clips", type=int, default=30)
     ap.add_argument("--hotspots", type=int, default=12)
