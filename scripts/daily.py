@@ -632,8 +632,18 @@ def main():
     cookies = ""
     if os.environ.get("YT_COOKIES"):
         cookies = os.path.join(work, "cookies.txt")
+        raw = os.environ["YT_COOKIES"]
+        # Some exporters (e.g. mobile) hand us one long line with no newlines.
+        # Rebuild a proper Netscape cookies.txt so yt-dlp can parse it.
+        if "\n" in raw.strip():
+            text = raw
+        else:
+            lines = [t for t in raw.split(" ") if t.strip() and t.count("\t") == 6]
+            text = "# Netscape HTTP Cookie File\n" + "\n".join(lines) + "\n"
+        if not text.endswith("\n"):
+            text += "\n"
         with open(cookies, "w") as f:
-            f.write(os.environ["YT_COOKIES"])
+            f.write(text)
     got = []
     for v in videos:
         try:
