@@ -508,10 +508,8 @@ def make_clip(job):
             [FF, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
              "-ss", "%.3f" % start, "-t", "%.3f" % dur, "-i", src,
              "-filter_complex",
-             "[0:v]split=2[bg][fg];"
-             "[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,gblur=sigma=25[bgb];"
-             "[fg]scale=1080:1920:force_original_aspect_ratio=decrease[fgs];"
-             "[bgb][fgs]overlay=(W-w)/2:(H-h)/2,format=yuv420p[v]",
+             "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
+             "crop=1080:1920,format=yuv420p[v]",
              "-map", "[v]", "-map", "0:a?",
              "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-r", "30",
              "-c:a", "aac", "-b:a", "128k", "-ar", "48000",
@@ -532,12 +530,6 @@ def make_clip(job):
         img = rr.render_caption(shown, i, rr.TEXT_CY, rr.MAX_W, rr.SIZE)
         pngs.append((img, a, b, shown))
         events.append((a, b, "CAP", shown))
-    ctx = ctx_line(job["title"])
-    if ctx and dur > 1.5:
-        cimg = rr.draw_block(ctx, rr.CTX_SIZE, rr.MAX_W, rr.CTX_CY, accent_word=None,
-                             color=rr.CTX_COLORS[job["rank"] % len(rr.CTX_COLORS)])
-        pngs.append((cimg, 0.3, min(4.4, dur - 0.4), ctx))
-        events.append((0.3, min(4.4, dur - 0.4), "CTX", ctx))
     pngs.sort(key=lambda x: x[1])
     out = os.path.join(job["out_dir"], job["file"])
     rr.build(job["key"], pngs, dur, src=plain, out=out, pngs_root=job["png_root"],

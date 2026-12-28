@@ -2,10 +2,11 @@
 """Burn captions in the style of the reference short (@KCLIPS) into the clips.
 
 Style (copied from the reference short the user gave):
-- bold heavy sans, uppercase, centered phrases of 2-5 words on 1-2 lines
-- white text with a soft dark shadow, one key word in a bright accent color
-- captions sit in the middle area of the frame
-- a quoted context line in lime/cyan near the bottom, shown for a few seconds
+- bold heavy italic sans, uppercase, centered phrases of 2-5 words on 1-2 lines
+- white text with a thin dark outline and soft shadow, the key phrase at the end
+  of each caption in a bright accent color (pink, yellow, cyan or lime)
+- captions sit in the middle of the full-frame vertical video (no blur band)
+- no bottom context line, like the reference
 
 Input:  ASR_DIR/<clip>.json (word timings), src/plain/<clip>.mp4
 Output: OUT_DIR/<clip>.mp4 (1080x1920) and OUT_DIR/subtitles.txt
@@ -48,21 +49,21 @@ if not os.path.exists(FF):
     FF = _sh.which("ffmpeg") or "ffmpeg"
 
 W, H = 1080, 1920
-TEXT_CY = 1225        # center of the caption block (lower part of the sharp band)
+TEXT_CY = 980         # center of the caption block (middle of the frame)
 CTX_CY = 1550         # center of the quoted context line (blurred bottom area)
 MAX_W = 900           # max line width in px
-SIZE = 88             # base font size, shrinks for long lines
-MIN_SIZE = 52
+SIZE = 96             # base font size, shrinks for long lines
+MIN_SIZE = 56
 CTX_SIZE = 52
+ITALIC = 0.17         # horizontal shear for the italic look
 
 WHITE = (255, 255, 255)
 ACCENTS = [
+    (255, 45, 145),    # pink
     (255, 225, 26),    # yellow
-    (255, 59, 48),     # red
-    (255, 138, 0),     # orange
-    (255, 45, 149),    # magenta
-    (214, 255, 58),    # lime
     (43, 231, 255),    # cyan
+    (170, 255, 50),    # lime
+    (255, 80, 30),     # orange-red
 ]
 CTX_COLORS = [(201, 255, 30), (43, 231, 255), (201, 255, 30), (255, 232, 40)]
 
@@ -175,18 +176,23 @@ def clean(text):
     return t
 
 
-def accent_index(tokens, seed):
-    """Pick the strongest word in the phrase (longest non-stopword)."""
-    best, best_len = None, 0
-    for i, tok in enumerate(tokens):
-        core = re.sub(r"[^A-Z0-9']", "", tok).lower()
-        if core in STOP or len(core) < 3:
-            continue
-        if len(core) > best_len:
-            best, best_len = i, len(core)
-    if best is None:
-        best = max(range(len(tokens)), key=lambda i: len(tokens[i]))
-    return best
+POSSESS = {"your", "my", "his", "her", "our", "their"}
+
+
+def accent_indices(tokens):
+    """Pick the key phrase: the last content words (up to 2), like the reference."""
+    n = len(tokens)
+    picked = []
+    i = n - 1
+    while i >= 0 and len(picked) < 2:
+        core = re.sub(r"[^a-z0-9']", "", tokens[i].lower())
+        if core in STOP and core not in POSSESS:
+            break
+        picked.append(i)
+        i -= 1
+    if not picked:
+        picked = [n - 1]
+    return set(picked)
 
 
 def wrap(tokens, font, max_w, max_lines=2):
@@ -235,9 +241,18 @@ def layout(text, size, max_w, max_lines=2):
     return font, 2, [text], MIN_SIZE
 
 
+def _italicize(img, shear=ITALIC):
+    """Slant the layer to the right at the top, like italic caption fonts."""
+    mid_y = H * 0.5
+    return img.transform(img.size, Image.AFFINE,
+                         (1, shear, -shear * mid_y, 0, 1, 0), resample=Image.BICUBIC)
+
+
 def draw_block(text, size, max_w, cy, accent_word=None, accent_color=None,
-               color=WHITE, max_lines=2):
+               color=WHITE, max_lines=2, accent_words=None, italic=True):
     """Draw centered lines with soft shadow. Return a full-frame RGBA image."""
+    if accent_words is None:
+        accent_words = {accent_word} if accent_word is not None else set()
     font, stroke, lines, size = layout(text, size, max_w, max_lines)
     probe = ImageDraw.Draw(Image.new("RGBA", (8, 8)))
     asc, desc = font.getmetrics()
@@ -263,7 +278,7 @@ def draw_block(text, size, max_w, cy, accent_word=None, accent_color=None,
         x = x0
         for wd in words:
             fill = color
-            if accent_word is not None and drawn == accent_word and accent_color:
+            if drawn in accent_words and accent_color:
                 fill = accent_color
             dm.text((x, y), wd, font=font, fill=(fill + (255,)),
                     stroke_width=stroke, stroke_fill=(0, 0, 0, 150))
@@ -272,7 +287,10 @@ def draw_block(text, size, max_w, cy, accent_word=None, accent_color=None,
             drawn += 1
             x += probe.textlength(wd + " ", font=font)
 
-    shadow = shadow.filter(ImageFilter.GaussianBlur(max(6, size // 12)))
+    shadow = shadow.filter(ImageFilter.GaussianBlur(max(6, size // 14)))
+    if italic:
+        shadow = _italicize(shadow)
+        main = _italicize(main)
     out = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     out.alpha_composite(shadow)
     out.alpha_composite(main)
@@ -281,9 +299,9 @@ def draw_block(text, size, max_w, cy, accent_word=None, accent_color=None,
 
 def render_caption(text, idx, cy, max_w, base_size, max_lines=2):
     tokens = text.split()
-    ai = accent_index(tokens, idx)
+    ai = accent_indices(tokens)
     color = ACCENTS[idx % len(ACCENTS)]
-    return draw_block(text, base_size, max_w, cy, accent_word=ai, accent_color=color,
+    return draw_block(text, base_size, max_w, cy, accent_words=ai, accent_color=color,
                       max_lines=max_lines)
 
 
