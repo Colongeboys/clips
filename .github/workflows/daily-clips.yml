@@ -12,7 +12,7 @@ on:
         default: "100"
       max_videos:
         description: "How many source videos"
-        default: "24"
+        default: "30"
       upload:
         description: "Upload to the site (1 = yes, 0 = only make files)"
         default: "1"
@@ -54,7 +54,7 @@ jobs:
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
           SITE_URL: https://clips-utt7cb.freebuff.site
           COUNT: ${{ github.event.inputs.count || '100' }}
-          MAX_VIDEOS: ${{ github.event.inputs.max_videos || '24' }}
+          MAX_VIDEOS: ${{ github.event.inputs.max_videos || '30' }}
           UPLOAD: ${{ github.event.inputs.upload || '1' }}
         run: |
           if [ "$UPLOAD" = "1" ]; then

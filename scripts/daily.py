@@ -578,7 +578,7 @@ def main():
     ap.add_argument("--day", default=datetime.datetime.now(datetime.timezone.utc).date().isoformat())
     ap.add_argument("--count", type=int, default=100)
     ap.add_argument("--channels", default=os.path.join(ROOT, "channels.txt"))
-    ap.add_argument("--max-videos", type=int, default=24)
+    ap.add_argument("--max-videos", type=int, default=30)
     ap.add_argument("--max-per-channel", type=int, default=3)
     ap.add_argument("--max-source-minutes", type=float, default=420)
     ap.add_argument("--max-video-minutes", type=float, default=40)
