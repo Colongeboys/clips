@@ -26,7 +26,7 @@ permissions:
 
 jobs:
   clips:
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
@@ -35,13 +35,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Check tools
-        shell: bash
-        run: |
-          command -v ffmpeg >/dev/null || { echo "ffmpeg not found. Install ffmpeg and add it to PATH."; exit 1; }
-          command -v python3 >/dev/null || command -v python >/dev/null || { echo "python not found."; exit 1; }
-          ffmpeg -version | head -1
-          python3 --version 2>/dev/null || python --version
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
       - name: Install Python packages
         run: pip install -r requirements.txt
