@@ -43,6 +43,9 @@ def _find_font():
 
 FONT = _find_font()
 FF = os.environ.get("FF") or os.path.join(os.path.expanduser("~"), "bin", "ffmpeg")
+if not os.path.exists(FF):
+    import shutil as _sh
+    FF = _sh.which("ffmpeg") or "ffmpeg"
 
 W, H = 1080, 1920
 TEXT_CY = 1225        # center of the caption block (lower part of the sharp band)
