@@ -645,7 +645,6 @@ def main():
             text += "\n"
         with open(cookies, "w") as f:
             f.write(text)
-        print("cookies: %d lines ready" % text.count(chr(10)), flush=True)
     got = []
     for v in videos:
         try:
