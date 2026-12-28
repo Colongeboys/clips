@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clips most likely to go viral</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #111; color: #eee; margin: 0; padding: 18px; }
+  h1 { font-size: 20px; font-weight: 600; margin-bottom: 6px; }
+  p { color: #aaa; font-size: 14px; line-height: 1.45; }
+  ul { list-style: none; padding: 0; max-width: 680px; margin: 14px auto 0; }
+  li { display: flex; gap: 12px; align-items: flex-start;
+       background: #1c1c1c; border: 1px solid #2a2a2a; border-radius: 10px;
+       padding: 10px; margin-bottom: 10px; }
+  .rank { width: 30px; flex: none; text-align: right; font-size: 18px; font-weight: 700; color: #7ee787; padding-top: 4px; }
+  video { width: 100px; aspect-ratio: 9 / 16; background: #000; border-radius: 8px; flex: none; }
+  .info { flex: 1; min-width: 0; }
+  .who { color: #888; font-size: 12px; display: block; margin-bottom: 4px; }
+  .hook { color: #eee; font-size: 14px; display: block; margin-bottom: 10px; line-height: 1.35; }
+  .btns { display: flex; gap: 8px; flex-wrap: wrap; }
+  a.btn, button.btn { display: inline-block; text-decoration: none; text-align: center;
+          color: #111; background: #7ee787; cursor: pointer; border: 0;
+          font-weight: 600; font-size: 14px; padding: 11px 14px;
+          border-radius: 8px; white-space: nowrap; font-family: inherit; }
+  button.btn { background: #2a2a2a; color: #ddd; }
+  a.btn:active { background: #a5f3b6; }
+  .tip { border-left: 3px solid #7ee787; padding-left: 10px; max-width: 680px; }
+  .empty { max-width: 680px; margin-top: 24px; color: #aaa; font-size: 15px; }
+  .src { color: #7ee787; font-size: 12px; text-decoration: none; }
+</style>
+</head>
+<body>
+<h1>Clips most likely to go viral</h1>
+<p id="sub">Loading today's clips...</p>
+<p>1080x1920, max 30 seconds, with sound. Captions are bold uppercase words in the middle of the clip, one key word in color, plus a short context line in quotes.</p>
+<p class="tip"><b>Tap Download on a clip.</b> The clip goes to your <b>Downloads</b> folder on your phone.<br>
+If your gallery app does not show it, open <b>Files</b> &gt; <b>Downloads</b>, touch and hold the clip, pick <b>Move to</b> &gt; <b>Pictures</b>.</p>
+<ul id="list"></ul>
+<p id="empty" class="empty" style="display:none">Today's clips are being made. Check back soon.</p>
+<script>
+var list = document.getElementById("list");
+var sub = document.getElementById("sub");
+var empty = document.getElementById("empty");
+
+function el(tag, cls, text) {
+  var e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function tags(c) {
+  var ch = (c.channel || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  var out = ["#shorts", "#fyp", "#viral"];
+  if (ch) out.push("#" + ch);
+  out.push("#clips");
+  return out.join(" ");
+}
+
+fetch("api/clips", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (data) {
+  var clips = (data && data.clips) || [];
+  if (!clips.length) {
+    sub.textContent = "No clips yet.";
+    empty.style.display = "block";
+    return;
+  }
+  var day = data.day || "";
+  var ago = "";
+  if (day) {
+    var d = new Date(day + "T00:00:00Z");
+    ago = " · " + d.toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
+  }
+  sub.textContent = clips.length + " clips for today" + ago + " · best first · new clips every day at 10:00 UTC";
+
+  clips.forEach(function (c, i) {
+    var li = document.createElement("li");
+
+    li.appendChild(el("span", "rank", String(c.rank || i + 1)));
+
+    var v = document.createElement("video");
+    v.src = "v/" + day + "/" + c.file;
+    v.controls = true;
+    v.preload = "none";
+    v.setAttribute("playsinline", "");
+    v.setAttribute("webkit-playsinline", "");
+
+    var info = el("div", "info");
+    var who = (c.channel || "") + (c.startLabel ? " · " + c.startLabel : "");
+    info.appendChild(el("span", "who", who));
+    info.appendChild(el("span", "hook", c.hook || c.sourceTitle || c.file));
+
+    var btns = el("div", "btns");
+    var save = el("a", "btn", "Download");
+    save.href = "d/" + day + "/" + c.file;
+    save.download = c.file;
+    save.addEventListener("click", function () {
+      save.textContent = "Downloading...";
+      setTimeout(function () { save.textContent = "Download"; }, 4000);
+    });
+    btns.appendChild(save);
+
+    var copy = el("button", "btn", "Copy caption");
+    copy.type = "button";
+    copy.addEventListener("click", function () {
+      var text = (c.hook || "") + " " + tags(c);
+      var done = function () { copy.textContent = "Copied"; setTimeout(function () { copy.textContent = "Copy caption"; }, 1600); };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done, function () { window.prompt("Copy caption:", text); });
+      } else {
+        window.prompt("Copy caption:", text);
+      }
+    });
+    btns.appendChild(copy);
+
+    if (c.sourceUrl) {
+      var a = el("a", "src", "Source clip");
+      a.href = c.sourceUrl;
+      a.target = "_blank";
+      a.rel = "noopener";
+      btns.appendChild(a);
+    }
+    info.appendChild(btns);
+
+    li.appendChild(v);
+    li.appendChild(info);
+    list.appendChild(li);
+  });
+}).catch(function () {
+  sub.textContent = "Could not load today's clips. Check your connection and try again.";
+});
+</script>
+</body>
+</html>

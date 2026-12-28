@@ -1,0 +1,20 @@
+.work/
+daily/
+node_modules/
+*.pyc
+__pycache__/
+
+# Local build output and media (not part of the repo)
+clips/
+clips_old*/
+src/
+*.png
+cliplist.txt
+good2.txt
+rest.txt
+sections.txt
+mobile_test.png
+
+# Local tool state
+site/.wrangler/
+site/public_old/

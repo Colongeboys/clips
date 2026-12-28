@@ -1,0 +1,14 @@
+# Source channels for the daily clips. One per line:  @handle  CHANNEL_ID
+# The daily job takes the newest long videos from these channels.
+@MrBeast   UCX6OQ3DkcsbYNE6H8uQQuVA
+@IShowSpeed UCWsDFcIhY2DBi3GB5uykGXA
+@N3on      UCsiqlKIUDHZJVG4smMvhF4w
+@N3onLive  UCI3yUCaowNGs-CZWEXPp7hA
+@KaiCenat  UCoEmptob-eEGKk18c2VplJg
+@xQcOW     UCmDTrq0LNgPodDOFZiSbsww
+@Jynxzi    UCjiXtODGCCulmhwypZAWSag
+@Sidemen   UCDogdKl7t7NHzQ95aEwkdMw
+@Sketch    UC04ewwTHjn4hCU40Tj2QneQ
+@Fanum     UCJ-rK_vd0Pw3J8kOjfW_m8g
+@PewDiePie UC-lHJZR3Gqxm24_Vd_AJ5Yw
+@AMP       UCdXTxWy0S-iw96JWGTsvm5A

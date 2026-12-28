@@ -1,0 +1,76 @@
+name: Daily clips
+
+# Makes 100 new clips and posts them on the site. Old clips are deleted.
+# Runs every day at 10:00 UTC. You can also start it by hand (Actions -> Daily clips -> Run workflow).
+on:
+  schedule:
+    - cron: "0 10 * * *"
+  workflow_dispatch:
+    inputs:
+      count:
+        description: "How many clips"
+        default: "100"
+      max_videos:
+        description: "How many source videos"
+        default: "24"
+      upload:
+        description: "Upload to the site (1 = yes, 0 = only make files)"
+        default: "1"
+
+concurrency:
+  group: daily-clips
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  clips:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Install Python packages
+        run: pip install -r requirements.txt
+
+      - name: Cache whisper model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: whisper-small-en-v1
+
+      - name: Make clips
+        env:
+          UPLOAD_TOKEN: ${{ secrets.UPLOAD_TOKEN }}
+          YT_PROXY: ${{ secrets.YT_PROXY }}
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+          SITE_URL: https://clips-utt7cb.freebuff.site
+          COUNT: ${{ github.event.inputs.count || '100' }}
+          MAX_VIDEOS: ${{ github.event.inputs.max_videos || '16' }}
+          UPLOAD: ${{ github.event.inputs.upload || '1' }}
+        run: |
+          if [ "$UPLOAD" = "1" ]; then
+            python scripts/daily.py --count "$COUNT" --max-videos "$MAX_VIDEOS" --upload
+          else
+            python scripts/daily.py --count "$COUNT" --max-videos "$MAX_VIDEOS" --no-upload
+          fi
+
+      - name: Save list and captions
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: daily-clips-${{ github.run_id }}
+          path: |
+            daily/*/manifest.json
+            daily/*/youtube_metadata.md
+            daily/*/captions.txt
+          if-no-files-found: ignore
+          retention-days: 14
