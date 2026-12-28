@@ -26,7 +26,7 @@ permissions:
 
 jobs:
   clips:
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
@@ -35,8 +35,13 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install ffmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Check tools
+        shell: bash
+        run: |
+          command -v ffmpeg >/dev/null || { echo "ffmpeg not found. Install ffmpeg and add it to PATH."; exit 1; }
+          command -v python3 >/dev/null || command -v python >/dev/null || { echo "python not found."; exit 1; }
+          ffmpeg -version | head -1
+          python3 --version 2>/dev/null || python --version
 
       - name: Install Python packages
         run: pip install -r requirements.txt
@@ -54,7 +59,7 @@ jobs:
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
           SITE_URL: https://clips-utt7cb.freebuff.site
           COUNT: ${{ github.event.inputs.count || '100' }}
-          MAX_VIDEOS: ${{ github.event.inputs.max_videos || '16' }}
+          MAX_VIDEOS: ${{ github.event.inputs.max_videos || '24' }}
           UPLOAD: ${{ github.event.inputs.upload || '1' }}
         run: |
           if [ "$UPLOAD" = "1" ]; then
