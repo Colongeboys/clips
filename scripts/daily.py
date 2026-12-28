@@ -114,6 +114,7 @@ def rss_videos(chan_id):
 def flat_videos(handle, limit=30):
     """Recent long videos of a channel with duration: id -> duration (s), newest first."""
     cmd = [YTDLP, "--flat-playlist", "--no-warnings", "--socket-timeout", "20",
+           "--js-runtimes", "node",
            "--playlist-end", str(limit), "--print", "%(id)s|%(duration)s",
            "https://www.youtube.com/" + handle + "/videos"]
     try:
@@ -207,7 +208,7 @@ def download(video, work, proxy, cookies):
     tmp = os.path.join(folder, video["id"] + ".part.mp4")
     cmd = [YTDLP, "--no-playlist", "--no-warnings", "--newline",
            "--retries", "5", "--fragment-retries", "5", "--socket-timeout", "20",
-           "--concurrent-fragments", "4",
+           "--js-runtimes", "node", "--concurrent-fragments", "4",
            "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b",
            "--merge-output-format", "mp4", "-o", tmp,
            "https://www.youtube.com/watch?v=" + video["id"]]
