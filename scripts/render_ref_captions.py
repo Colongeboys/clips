@@ -26,7 +26,22 @@ PLAIN = os.path.join(ROOT, "src", "plain")
 CLIPS = os.environ.get("OUT_DIR") or os.path.join(ROOT, "clips")
 ASR = os.environ.get("ASR_DIR") or "/tmp/asr_v3"
 PNGS = os.environ.get("PNG_DIR") or "/tmp/capref"
-FONT = os.environ.get("CAP_FONT") or os.path.expanduser("~/.local/share/fonts/ArchivoBlack-Regular.ttf")
+def _find_font():
+    cands = []
+    if os.environ.get("CAP_FONT"):
+        cands.append(os.environ["CAP_FONT"])
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cands += [os.path.join(here, "fonts", "ArchivoBlack-Regular.ttf"),
+              os.path.join(here, "ArchivoBlack-Regular.ttf"),
+              os.path.expanduser("~/.local/share/fonts/ArchivoBlack-Regular.ttf"),
+              "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+              "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"]
+    for c in cands:
+        if c and os.path.exists(c):
+            return c
+    return cands[0]
+
+FONT = _find_font()
 FF = os.environ.get("FF") or os.path.join(os.path.expanduser("~"), "bin", "ffmpeg")
 
 W, H = 1080, 1920

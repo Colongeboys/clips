@@ -645,13 +645,7 @@ def main():
             text += "\n"
         with open(cookies, "w") as f:
             f.write(text)
-        print("cookies: %d lines (yt-dlp %s)" % (text.count(chr(10)), YTDLP), flush=True)
-        import subprocess as _sp
-        try:
-            _v = _sp.run([YTDLP, "--version"], capture_output=True, text=True, timeout=30)
-            print("yt-dlp version: %s" % _v.stdout.strip(), flush=True)
-        except Exception as _e:
-            print("yt-dlp version check failed: %s" % _e, flush=True)
+        print("cookies: %d lines ready" % text.count(chr(10)), flush=True)
     got = []
     for v in videos:
         try:
