@@ -844,9 +844,9 @@ def main():
                     help="source videos with at least this many views always count as viral")
     ap.add_argument("--min-replay", type=float, default=0.5,
                     help="moments need at least this part (0..1) of the video's top replay value")
-    ap.add_argument("--max-per-video", type=int, default=16, help="moments kept per source video")
+    ap.add_argument("--max-per-video", type=int, default=20, help="moments kept per source video")
     ap.add_argument("--max-per-channel-clips", type=int, default=30)
-    ap.add_argument("--hotspots", type=int, default=24)
+    ap.add_argument("--hotspots", type=int, default=36)
     ap.add_argument("--min-len", type=float, default=10.0)
     ap.add_argument("--max-len", type=float, default=28.5)
     ap.add_argument("--model", default=os.environ.get("ASR_MODEL", "small.en"))
