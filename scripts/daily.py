@@ -5,7 +5,8 @@
 2. Download them (yt-dlp), scan loud moments and transcribe them with whisper.
 3. Score every 9-28 s window by YouTube's replay popularity, loudness, speech, hype words.
 4. Keep the best N (default 100) from all videos, cut them vertical with a
-   blurred background, burn the reference-style captions in, write metadata.
+   blurred background, burn the reference-style captions in, put a ducked
+   royalty-free music bed under the speech (music/*.mp3), write metadata.
 5. Upload the clips to the site storage and publish the ranked list.
    The worker deletes every clip of earlier days.
 
@@ -542,7 +543,7 @@ def score_candidate(c, env, med, env_max, step=0.5, rep=1.0, views=0):
              + 0.8 * min(wps, 3.0) + 0.35 * excl + 0.5 * min(hype, 6) + 0.5 * hot
              + 3.0 * rep + 1.0 * viral
              - 0.02 * max(0.0, dur - 22.0))
-    c.update({"score": round(score, 3), "loud": round(loud, 2),
+    c.update({"score": round(score, 3), "loud": round(loud, 2), "peak": round(peak, 2),
               "hype": hype, "wps": round(wps, 2), "replay": round(rep, 2)})
     return score
 
@@ -657,6 +658,55 @@ def ctx_line(title):
     return '"' + t + '"'
 
 
+MUSIC_DIR = os.path.join(ROOT, "music")
+MUSIC_TRACKS = {
+    "hype": "hype-phonk.mp3",          # loud, fast, high-energy moments (phonk)
+    "trap": "trap-upbeat.mp3",         # banter, jokes, light hype (upbeat trap)
+    "suspense": "suspense.mp3",        # reveals, twists, tense stories
+    "emotional": "lofi-emotional.mp3",  # personal stories, soft moments
+}
+MUSIC_GAIN = 0.14  # music level under the voice (about -17 dB), like viral clips
+SUSPENSE_RE = re.compile(
+    r"\b(wait|stop|secret|reveal|scared|afraid|dead|dying|never|whoa|holy|oh my|"
+    r"actually|watch|look|then|but|why|how)\b", re.I)
+EMOTION_RE = re.compile(
+    r"\b(love|sad|sorry|miss|cried|cry|mom|dad|mother|father|family|brother|sister|"
+    r"story|lost|thank|heart|feel|hurt|happy|proud|life|dream|child|kid|home)\b", re.I)
+
+
+def pick_music(c):
+    """Pick the music mood of a moment from its sound and its words."""
+    text = c.get("text", "")
+    loud = c.get("loud", 0.0) or 0.0
+    peak = c.get("peak", 0.0) or 0.0
+    hype = len(HYPE.findall(text))
+    excl = text.count("!") + text.count("?")
+    if loud >= 2.2 or peak >= 4.0 or (hype >= 3 and excl >= 1):
+        return "hype"
+    if EMOTION_RE.search(text) and hype < 2:
+        return "emotional"
+    if SUSPENSE_RE.search(text) and excl >= 1:
+        return "suspense"
+    if hype >= 2 and excl >= 1:
+        return "suspense"
+    return "trap"
+
+
+def mix_music(plain, music, out, dur, gain=MUSIC_GAIN):
+    """Loop the music under the speech and duck it while someone talks."""
+    af = ("[1:a]atrim=0:%.3f,asetpts=N/SR/TB,volume=%.3f,afade=t=in:d=0.25,"
+          "afade=t=out:st=%.3f:d=0.6[m];"
+          "[m][0:a]sidechaincompress=threshold=0.03:ratio=10:attack=8:release=280[duck];"
+          "[0:a][duck]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[aout]"
+          % (dur, gain, max(0.0, dur - 0.6)))
+    subprocess.run(
+        [FF, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+         "-i", plain, "-stream_loop", "-1", "-i", music,
+         "-filter_complex", af, "-map", "0:v", "-map", "[aout]",
+         "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+         "-t", "%.3f" % dur, "-movflags", "+faststart", out], check=True)
+
+
 def short_hook(text, limit=110):
     """First one or two sentences of the clip text, for the page and the title."""
     text = re.sub(r"\s+", " ", text).strip()
@@ -702,6 +752,19 @@ def make_clip(job):
              "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-r", "30",
              "-c:a", "aac", "-b:a", "128k", "-ar", "48000",
              "-movflags", "+faststart", plain], check=True)
+
+    # background music: loop a royalty-free bed under the speech, ducked while talking
+    track = MUSIC_TRACKS.get(job.get("music") or "")
+    if track:
+        music = os.path.join(MUSIC_DIR, track)
+        if os.path.exists(music):
+            probe = subprocess.run([FP, "-v", "error", "-select_streams", "a", "-show_entries",
+                                    "stream=codec_type", "-of", "csv=p=0", plain],
+                                   capture_output=True, text=True)
+            if "audio" in (probe.stdout or ""):
+                mixed = os.path.join(plain_dir, job["key"] + ".music.mp4")
+                mix_music(plain, music, mixed, dur, job.get("music_gain", MUSIC_GAIN))
+                plain = mixed
 
     words = []
     for w in job["words"]:
@@ -790,6 +853,8 @@ def main():
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--crf", type=int, default=22, help="x264 quality: higher = smaller file")
     ap.add_argument("--preset", default="medium", help="x264 speed preset (slower = smaller file at the same quality)")
+    ap.add_argument("--music-gain", type=float, default=MUSIC_GAIN,
+                    help="background music level under the voice (0.14 = about -17 dB)")
     ap.add_argument("--work", default=os.path.join(ROOT, ".work", "daily"))
     ap.add_argument("--out", default="")
     ap.add_argument("--site", default=os.environ.get("SITE_URL") or "https://clips-utt7cb.freebuff.site")
@@ -916,7 +981,8 @@ def main():
             "src": v["path"], "start": m["start"], "end": m["end"],
             "words": words_of[m["id"]], "title": m["title"], "handle": m["handle"],
             "out_dir": out_dir, "work": work, "png_root": png_root, "crf": args.crf,
-            "preset": args.preset,
+            "preset": args.preset, "music": pick_music(m),
+            "music_gain": args.music_gain,
         })
     results, done = [], 0
     if args.jobs > 1:
@@ -954,7 +1020,7 @@ def main():
             "start": round(m["start"], 2), "end": round(m["end"], 2),
             "startLabel": start_label(m["start"]), "sourceUrl": url, "hook": hook,
             "score": m["score"], "views": m.get("views", 0), "replay": m.get("replay", 0),
-            "perf": m.get("perf", 0),
+            "perf": m.get("perf", 0), "music": j.get("music", ""),
         })
         r = ev_by_key.get(j["key"], {})
         cap_lines.append("== %s  [%s  %s  score %.2f]" % (j["file"], m["handle"], start_label(start), m["score"]))
@@ -968,6 +1034,7 @@ def main():
         md.append("- Source: %s (%s, %s, %d views, replay %.2f)" % (
             url, m["title"], start_label(start), m.get("views", 0), m.get("replay", 0)))
         md.append("- Title: %s %s" % (title_line, "#shorts"))
+        md.append("- Music: %s" % j.get("music", ""))
         md.append("- Caption: %s #shorts #fyp #viral %s" % (hook, ch_tag))
         md.append("- Hashtags: #shorts #fyp #viral %s" % ch_tag)
         md.append("")
