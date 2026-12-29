@@ -3,7 +3,7 @@
 
 1. Find new long videos from the channels in channels.txt (RSS feed + video list).
 2. Download them (yt-dlp), scan loud moments and transcribe them with whisper.
-3. Score every 9-28 s window by loudness, speech, hype words and punctuation.
+3. Score every 9-28 s window by YouTube's replay popularity, loudness, speech, hype words.
 4. Keep the best N (default 100) from all videos, cut them vertical with a
    blurred background, burn the reference-style captions in, write metadata.
 5. Upload the clips to the site storage and publish the ranked list.
@@ -147,6 +147,11 @@ def discover(args, seen):
         except Exception as e:  # noqa: BLE001
             print("discover %s failed: %s" % (ch["handle"], e), flush=True)
             return ch["handle"], []
+        # Only videos that did well on YouTube: enough views, and at least
+        # the channel's own middle (median) view count.
+        seen_views = sorted(v["views"] for v in feed if v["views"] > 0)
+        med = seen_views[len(seen_views) // 2] if seen_views else 0
+        gate = max(args.min_views, args.min_perf * med)
         rows = []
         for v in feed:
             if v["shorts"] or v["id"] not in durs:
@@ -160,7 +165,10 @@ def discover(args, seen):
                 continue
             if pub < oldest:
                 continue
+            if v["views"] < gate:
+                continue
             rows.append(dict(v, handle=ch["handle"], duration=dur, date=pub,
+                             perf=round(v["views"] / float(med or 1), 2),
                              seen=v["id"] in seen, seen_day=seen.get(v["id"], "")))
         return ch["handle"], rows
 
@@ -180,8 +188,9 @@ def discover(args, seen):
             pool = [v for v in cands.get(h, []) if v["id"] not in used_ids]
             if not pool:
                 continue
-            # new videos first; reuse old ones only when a channel has no new ones
-            pool.sort(key=lambda v: (v["seen"], v.get("seen_day", "")))
+            # new videos first; reuse old ones only when a channel has no new ones.
+            # Within a channel, take the videos that did best on YouTube first.
+            pool.sort(key=lambda v: (v["seen"], -v.get("perf", 0), v.get("seen_day", "")))
             v = pool[0]
             if total_s + v["duration"] > limit_s and picked:
                 continue
@@ -195,9 +204,9 @@ def discover(args, seen):
         if not added:
             break
     for v in picked:
-        print("source: %s  %s  %s  %d:%02d  %s" % (
+        print("source: %s  %s  %s  %d:%02d  views %d  %s" % (
             v["handle"], v["id"], v["published"], int(v["duration"]) // 60,
-            int(v["duration"]) % 60, v["title"]), flush=True)
+            int(v["duration"]) % 60, v.get("views", 0), v["title"]), flush=True)
     return picked, sum(v["duration"] for v in picked)
 
 
@@ -248,7 +257,7 @@ def _download_once(video, folder, dest, proxy, cookies, timeout):
            "--retries", "2", "--fragment-retries", "3", "--socket-timeout", "15",
            "--js-runtimes", "node", "--concurrent-fragments", "4",
            "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b",
-           "--merge-output-format", "mp4", "-o", tmp,
+           "--write-info-json", "--merge-output-format", "mp4", "-o", tmp,
            "https://www.youtube.com/watch?v=" + video["id"]]
     if proxy:
         cmd[1:1] = ["--proxy", proxy if "://" in proxy else "http://" + proxy]
@@ -262,6 +271,12 @@ def _download_once(video, folder, dest, proxy, cookies, timeout):
         return False, "timeout after %ds" % timeout
     if p.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 200000:
         os.replace(tmp, dest)
+        info = tmp + ".info.json"
+        if os.path.exists(info):
+            try:
+                os.replace(info, dest + ".info.json")
+            except OSError:
+                pass
         return True, ""
     err = (p.stderr or p.stdout or "").strip().splitlines()
     err = err[-1] if err else "yt-dlp failed"
@@ -343,7 +358,24 @@ def envelope(path, step=0.5, rate=8000):
     return np.sqrt((a[:m * n].reshape(m, n) ** 2).mean(axis=1))
 
 
-def pick_hotspots(env, count, step=0.5, win_s=30.0, skip_head=10.0, skip_tail=8.0):
+def replay_curve(heat, n, step=0.5):
+    """YouTube 'most replayed' popularity per step (0..1), from the yt-dlp heatmap."""
+    out = np.zeros(max(0, n), dtype=np.float32)
+    if not heat or n <= 0:
+        return out
+    for b in heat:
+        try:
+            s, e, val = float(b["start_time"]), float(b["end_time"]), float(b["value"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        a = max(0, min(n, int(round(s / step))))
+        z = max(0, min(n, int(round(e / step))))
+        if z > a:
+            np.maximum(out[a:z], val, out=out[a:z])
+    return out
+
+
+def pick_hotspots(env, count, step=0.5, win_s=30.0, skip_head=10.0, skip_tail=8.0, heat=None):
     win = int(round(win_s / step))
     total = len(env) * step
     if len(env) < win + 4 or total < win_s + skip_head + skip_tail + 4:
@@ -355,7 +387,16 @@ def pick_hotspots(env, count, step=0.5, win_s=30.0, skip_head=10.0, skip_tail=8.
     idx = np.where(ok)[0]
     if len(idx) == 0:
         return []
-    order = idx[np.argsort(-sums[idx])]
+    weight = sums[idx]
+    heatmap = replay_curve(heat, len(env), step)
+    if len(heatmap) == len(env) and heatmap.max() > 0:
+        hc = np.concatenate([[0.0], np.cumsum(heatmap, dtype=np.float64)])
+        hsum = (hc[win:] - hc[:-win])[idx]
+        sw = sums[idx]
+        # mostly follow YouTube's replay graph, with loudness as a tie-breaker
+        weight = (0.2 * (sw / sw.max() if sw.max() > 0 else sw)
+                  + 0.8 * (hsum / hsum.max() if hsum.max() > 0 else hsum))
+    order = idx[np.argsort(-weight)]
     chosen = []
     for i in order:
         s = float(i * step)
@@ -391,7 +432,7 @@ def scan_video(job):
     """Find loud spots in one video and transcribe them. Runs in a worker process."""
     path = job["path"]
     env = envelope(path)
-    starts = pick_hotspots(env, job["hotspots"])
+    starts = pick_hotspots(env, job["hotspots"], heat=job.get("heat"))
     model = get_model(job["model"], job["threads"])
     os.makedirs(job["asr_dir"], exist_ok=True)
     windows = []
@@ -426,8 +467,11 @@ def scan_video(job):
         print("  asr %s @%ds: %d words" % (job["id"], int(st), len(words)), flush=True)
     med = float(np.median(env)) if len(env) else 0.0
     mx = float(env.max()) if len(env) else 0.0
+    heat = job.get("heat") or []
+    replay = replay_curve(heat, len(env))
     return {"id": job["id"], "windows": windows, "median": med, "max": mx,
-            "env": [round(float(x), 5) for x in env]}
+            "env": [round(float(x), 5) for x in env],
+            "replay": [round(float(x), 4) for x in replay]}
 
 
 # ------------------------------------------------------------------- scoring
@@ -469,7 +513,7 @@ def hotspot_candidates(hs, min_len, max_len):
     return out
 
 
-def score_candidate(c, env, med, env_max, step=0.5):
+def score_candidate(c, env, med, env_max, step=0.5, rep=1.0):
     a = max(0, int(c["start"] / step))
     b = max(a + 1, int(c["end"] / step))
     seg = env[a:b]
@@ -488,53 +532,82 @@ def score_candidate(c, env, med, env_max, step=0.5):
     hot = 1.0 if env_max > 1e-6 and float(seg.max()) >= 0.97 * env_max else 0.0
     score = (1.5 * math.log1p(min(loud, 12.0)) + 0.7 * math.log1p(min(peak, 20.0))
              + 0.8 * min(wps, 3.0) + 0.35 * excl + 0.5 * min(hype, 6) + 0.5 * hot
+             + 2.0 * rep
              - 0.02 * max(0.0, dur - 22.0))
     c.update({"score": round(score, 3), "loud": round(loud, 2),
-              "hype": hype, "wps": round(wps, 2)})
+              "hype": hype, "wps": round(wps, 2), "replay": round(rep, 2)})
     return score
 
 
 def pick_moments(scans, videos, args):
     by_id = {v["id"]: v for v in videos}
-    all_c = []
+    per_video = []
+    n_heat = 0
     for sc in scans:
         v = by_id[sc["id"]]
         env = np.array(sc["env"], dtype=np.float32)
+        rep_curve = np.array(sc.get("replay") or [], dtype=np.float32)
+        rep_max = float(rep_curve.max()) if len(rep_curve) else 0.0
+        if rep_max > 0:
+            n_heat += 1
         cands = []
         for hs in sc["windows"]:
             for c in hotspot_candidates(hs, args.min_len, args.max_len):
-                if score_candidate(c, env, sc["median"], sc["max"]) > 0:
+                rep = 1.0
+                if rep_max > 0:
+                    a = max(0, int(c["start"] / 0.5))
+                    b = max(a + 1, min(len(rep_curve), int(c["end"] / 0.5)))
+                    seg = rep_curve[a:b]
+                    rep = float(seg.mean() / rep_max) if len(seg) else 0.0
+                if score_candidate(c, env, sc["median"], sc["max"], rep=rep) > 0:
                     cands.append(c)
         cands.sort(key=lambda c: -c["score"])
-        chosen, seen_text = [], set()
-        for c in cands:
-            key = re.sub(r"[^a-z0-9]+", " ", c["text"].lower()).strip()
-            if key in seen_text:
-                continue
-            if any(c["start"] < o["end"] - 0.3 and c["end"] > o["start"] + 0.3 for o in chosen):
-                continue
-            chosen.append(c)
-            seen_text.add(key)
-            if len(chosen) >= args.max_per_video:
-                break
-        for c in chosen:
-            c.update({"id": v["id"], "handle": v["handle"], "title": v["title"],
-                      "views": v["views"], "published": v["published"]})
-            all_c.append(c)
-    all_c.sort(key=lambda c: -c["score"])
+        per_video.append((v, cands))
+    print("replay graph available for %d/%d sources" % (n_heat, len(scans)), flush=True)
 
-    # keep the best, with a per-channel cap so many creators show up
-    out, per_ch = [], {}
-    for c in all_c:
-        h = c["handle"]
-        if per_ch.get(h, 0) >= args.max_per_channel_clips:
-            continue
-        out.append(c)
-        per_ch[h] = per_ch.get(h, 0) + 1
-        if len(out) >= args.count:
+    def build(floor):
+        all_c = []
+        for v, cands in per_video:
+            chosen, seen_text = [], set()
+            for c in cands:
+                if c["replay"] < floor:
+                    continue
+                key = re.sub(r"[^a-z0-9]+", " ", c["text"].lower()).strip()
+                if key in seen_text:
+                    continue
+                if any(c["start"] < o["end"] - 0.3 and c["end"] > o["start"] + 0.3 for o in chosen):
+                    continue
+                chosen.append(c)
+                seen_text.add(key)
+                if len(chosen) >= args.max_per_video:
+                    break
+            for c in chosen:
+                c.update({"id": v["id"], "handle": v["handle"], "title": v["title"],
+                          "views": v["views"], "published": v["published"]})
+                all_c.append(c)
+        all_c.sort(key=lambda c: -c["score"])
+        # keep the best, with a per-channel cap so many creators show up
+        out, per_ch = [], {}
+        for c in all_c:
+            h = c["handle"]
+            if per_ch.get(h, 0) >= args.max_per_channel_clips:
+                continue
+            out.append(c)
+            per_ch[h] = per_ch.get(h, 0) + 1
+            if len(out) >= args.count:
+                break
+        return all_c, out, per_ch
+
+    # First try: only moments in parts that people replayed on YouTube.
+    # If that gives too few clips, lower the bar step by step to keep 100.
+    floors = [args.min_replay, args.min_replay / 2.0, 0.0]
+    floors = [f for i, f in enumerate(floors) if i == 0 or f != floors[i - 1]]
+    for floor in floors:
+        all_c, out, per_ch = build(floor)
+        if len(out) >= args.count or floor == 0.0:
             break
-    print("moments: %d candidates, kept %d from %d sources, channels: %s" % (
-        len(all_c), len(out), len({c["id"] for c in out}),
+    print("moments: %d candidates, kept %d from %d sources, replay floor %.2f, channels: %s" % (
+        len(all_c), len(out), len({c["id"] for c in out}), floor,
         ", ".join("%s %d" % kv for kv in sorted(per_ch.items()))), flush=True)
     return out
 
@@ -673,9 +746,15 @@ def main():
     ap.add_argument("--channels", default=os.path.join(ROOT, "channels.txt"))
     ap.add_argument("--max-videos", type=int, default=30)
     ap.add_argument("--max-per-channel", type=int, default=3)
-    ap.add_argument("--max-source-minutes", type=float, default=420)
+    ap.add_argument("--max-source-minutes", type=float, default=480)
     ap.add_argument("--max-video-minutes", type=float, default=40)
     ap.add_argument("--max-age-days", type=int, default=30)
+    ap.add_argument("--min-views", type=int, default=100000,
+                    help="source videos need at least this many YouTube views")
+    ap.add_argument("--min-perf", type=float, default=1.0,
+                    help="source videos need at least this x the channel median views")
+    ap.add_argument("--min-replay", type=float, default=0.25,
+                    help="moments need at least this part (0..1) of the video's top replay value")
     ap.add_argument("--max-per-video", type=int, default=14, help="moments kept per source video")
     ap.add_argument("--max-per-channel-clips", type=int, default=30)
     ap.add_argument("--hotspots", type=int, default=12)
@@ -743,9 +822,20 @@ def main():
         try:
             path = download(v, work, proxy, cookies)
             v["path"] = path
+            info_path = path + ".info.json"
+            if os.path.exists(info_path):
+                try:
+                    info = json.load(open(info_path))
+                    if info.get("heatmap"):
+                        v["heatmap"] = info["heatmap"]
+                    if info.get("view_count"):
+                        v["views"] = int(info["view_count"])
+                except Exception:  # noqa: BLE001
+                    pass
             got.append(v)
-            print("downloaded %s (%s, %d MB)" % (v["id"], v["handle"],
-                  os.path.getsize(path) // (1024 * 1024)), flush=True)
+            print("downloaded %s (%s, %d MB, views %d, replay graph %s)" % (
+                  v["id"], v["handle"], os.path.getsize(path) // (1024 * 1024),
+                  v.get("views", 0), "yes" if v.get("heatmap") else "no"), flush=True)
         except Exception as e:  # noqa: BLE001
             print("skip %s: %s" % (v["id"], e), flush=True)
     if not got:
@@ -754,6 +844,7 @@ def main():
     # 3. scan loud spots + transcribe
     threads = max(1, (os.cpu_count() or 4) // max(1, args.jobs))
     jobs = [{"id": v["id"], "path": v["path"], "hotspots": args.hotspots,
+             "heat": v.get("heatmap") or [],
              "asr_dir": asr_dir, "model": args.model, "threads": threads} for v in got]
     scans = []
     if args.jobs > 1:
@@ -836,7 +927,7 @@ def main():
             "sourceTitle": m["title"], "videoId": m["id"],
             "start": round(m["start"], 2), "end": round(m["end"], 2),
             "startLabel": start_label(m["start"]), "sourceUrl": url, "hook": hook,
-            "score": m["score"],
+            "score": m["score"], "views": m.get("views", 0), "replay": m.get("replay", 0),
         })
         r = ev_by_key.get(j["key"], {})
         cap_lines.append("== %s  [%s  %s  score %.2f]" % (j["file"], m["handle"], start_label(start), m["score"]))
@@ -847,7 +938,8 @@ def main():
         title_line = hook[:90] + ("..." if len(hook) > 90 else "")
         md.append("## %d. %s — %s" % (j["rank"], m["handle"], start_label(start)))
         md.append("- File: `%s`" % j["file"])
-        md.append("- Source: %s (%s, %s)" % (url, m["title"], start_label(start)))
+        md.append("- Source: %s (%s, %s, %d views, replay %.2f)" % (
+            url, m["title"], start_label(start), m.get("views", 0), m.get("replay", 0)))
         md.append("- Title: %s %s" % (title_line, "#shorts"))
         md.append("- Caption: %s #shorts #fyp #viral %s" % (hook, ch_tag))
         md.append("- Hashtags: #shorts #fyp #viral %s" % ch_tag)
