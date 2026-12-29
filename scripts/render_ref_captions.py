@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Burn captions in the style of the reference short (@KCLIPS) into the clips.
 
-Style (copied from the reference short the user gave):
-- bold heavy italic sans, uppercase, centered phrases of 2-5 words on 1-2 lines
-- white text with a thin dark outline and soft shadow, the key phrase at the end
-  of each caption in a bright accent color (pink, yellow, cyan or lime)
+Style (reference short + the style seen in the most viral Shorts):
+- bold heavy italic sans, uppercase, centered phrases of 1-3 words on 1-2 lines
+- white text with a thick black outline and soft shadow, like MrBeast/Impact captions
+- kinetic captions: the word being spoken pops bigger and turns bright yellow
+  (the 'Beast Mode' word-by-word highlight used by most viral clips)
 - captions sit in the middle of the full-frame vertical video (no blur band)
 - no bottom context line, like the reference
 
@@ -58,6 +59,7 @@ CTX_SIZE = 52
 ITALIC = 0.17         # horizontal shear for the italic look
 
 WHITE = (255, 255, 255)
+YELLOW = (255, 230, 0)   # active word highlight used by the most viral clips
 ACCENTS = [
     (255, 45, 145),    # pink
     (255, 225, 26),    # yellow
@@ -81,10 +83,10 @@ CONTEXT = {
     "clip10": ('"SPEED VS ROBOTS IN CHINA"', 0.3, 4.3),
 }
 
-# caption phrasing: short chunks like the reference
+# caption phrasing: 1-3 words per screen, like the most viral clips
 MAX_CHARS = 20
-MAX_WORDS = 4
-MAX_HOLD = 2.4
+MAX_WORDS = 3
+MAX_HOLD = 1.8
 
 STOP = {"the", "a", "an", "to", "of", "in", "and", "is", "it", "i", "i'm", "at", "you",
         "that's", "it's", "for", "on", "my", "your", "he", "we", "was", "are", "do",
@@ -156,15 +158,36 @@ def chunks_of(words, dur):
         if end <= start:
             continue
         seen.add(key)
-        out.append([start, end, text])
+        out.append([start, end, text, chunk])
         last_end = end
     # no caption may overlap the next one
     for i in range(len(out) - 1):
-        a, b, _ = out[i]
+        a, b, _, _ = out[i]
         na = out[i + 1][0]
         if b > na - 0.05:
             out[i][1] = min(b, max(a + 0.3, na - 0.05))
-    return [(a, b, t) for a, b, t in out if b - a > 0.2]
+    res = []
+    for a, b, t, chunk in out:
+        if b - a <= 0.2:
+            continue
+        ntok = max(1, len(t.split()))
+        # one time slot per spoken word: (start, end, token index)
+        slots = []
+        for k, w in enumerate(chunk):
+            ws = max(a, min(b, w["s"]))
+            nxt = chunk[k + 1]["s"] if k + 1 < len(chunk) else b
+            we = max(ws, min(b, max(nxt, w["e"])))
+            if we - ws < 0.04:
+                continue
+            slots.append([round(ws, 2), round(we, 2), min(k, ntok - 1)])
+        if not slots:
+            slots = [[round(a, 2), round(b, 2), ntok - 1]]
+        if slots[0][0] > a:
+            slots[0][0] = round(a, 2)
+        if slots[-1][1] < b:
+            slots[-1][1] = round(b, 2)
+        res.append((round(a, 2), round(b, 2), t, slots))
+    return res
 
 
 def clean(text):
@@ -235,10 +258,10 @@ def layout(text, size, max_w, max_lines=2):
         font = ImageFont.truetype(FONT, size)
         lines = wrap(text.split(), font, max_w, max_lines)
         if lines:
-            return font, max(2, int(size * 0.035)), lines, size
+            return font, max(3, int(size * 0.08)), lines, size
         size -= 4
     font = ImageFont.truetype(FONT, MIN_SIZE)
-    return font, 2, [text], MIN_SIZE
+    return font, max(3, int(MIN_SIZE * 0.08)), [text], MIN_SIZE
 
 
 def _italicize(img, shear=ITALIC):
@@ -249,8 +272,11 @@ def _italicize(img, shear=ITALIC):
 
 
 def draw_block(text, size, max_w, cy, accent_word=None, accent_color=None,
-               color=WHITE, max_lines=2, accent_words=None, italic=True):
-    """Draw centered lines with soft shadow. Return a full-frame RGBA image."""
+               color=WHITE, max_lines=2, accent_words=None, italic=True, active=None):
+    """Draw centered lines with soft shadow. Return a full-frame RGBA image.
+
+    active: token index drawn bigger and in accent_color (kinetic highlight).
+    """
     if accent_words is None:
         accent_words = {accent_word} if accent_word is not None else set()
     font, stroke, lines, size = layout(text, size, max_w, max_lines)
@@ -261,31 +287,53 @@ def draw_block(text, size, max_w, cy, accent_word=None, accent_color=None,
     block_h = lead * len(lines)
     top = cy - block_h // 2
 
-    # tokens with accent info, per line
-    plan = []
+    big_size = int(round(size * 1.16))
+    big_font = ImageFont.truetype(FONT, big_size)
+    big_stroke = max(stroke + 1, int(big_size * 0.08))
+    space_w = probe.textlength(" ", font=font)
+
+    def word_w(wd, gi):
+        if active is not None and gi == active and accent_color:
+            return probe.textlength(wd, font=big_font)
+        return probe.textlength(wd, font=font)
+
+    # lay out each line with room for the bigger active word, so words never touch
+    plan, gi = [], 0
     for li, line in enumerate(lines):
-        wt = probe.textlength(line, font=font)
-        x0 = (W - wt) / 2
         words = line.split(" ")
-        plan.append((li, x0, words))
+        widths = [word_w(wd, gi + k) for k, wd in enumerate(words)]
+        total = sum(widths) + space_w * max(0, len(words) - 1)
+        plan.append((li, (W - total) / 2.0, words, widths))
+        gi += len(words)
 
     shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     main = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     ds, dm = ImageDraw.Draw(shadow), ImageDraw.Draw(main)
     drawn = 0
-    for li, x0, words in plan:
+    for li, x0, words, widths in plan:
         y = top + li * lead
         x = x0
-        for wd in words:
+        for wd, ww in zip(words, widths):
             fill = color
             if drawn in accent_words and accent_color:
                 fill = accent_color
-            dm.text((x, y), wd, font=font, fill=(fill + (255,)),
-                    stroke_width=stroke, stroke_fill=(0, 0, 0, 150))
-            ds.text((x, y + int(size * 0.09)), wd, font=font, fill=(0, 0, 0, 230),
-                    stroke_width=stroke, stroke_fill=(0, 0, 0, 230))
+            if active is not None and drawn == active and accent_color:
+                # active word pops bigger and turns bright, like viral captions
+                cx = x + ww / 2.0
+                base_y = y + asc
+                ds.text((cx, base_y + int(size * 0.09)), wd, font=big_font, anchor="ms",
+                        fill=(0, 0, 0, 230), stroke_width=big_stroke,
+                        stroke_fill=(0, 0, 0, 230))
+                dm.text((cx, base_y), wd, font=big_font, anchor="ms",
+                        fill=(accent_color + (255,)), stroke_width=big_stroke,
+                        stroke_fill=(0, 0, 0, 235))
+            else:
+                dm.text((x, y), wd, font=font, fill=(fill + (255,)),
+                        stroke_width=stroke, stroke_fill=(0, 0, 0, 235))
+                ds.text((x, y + int(size * 0.09)), wd, font=font, fill=(0, 0, 0, 230),
+                        stroke_width=stroke, stroke_fill=(0, 0, 0, 230))
             drawn += 1
-            x += probe.textlength(wd + " ", font=font)
+            x += ww + space_w
 
     shadow = shadow.filter(ImageFilter.GaussianBlur(max(6, size // 14)))
     if italic:
@@ -297,12 +345,14 @@ def draw_block(text, size, max_w, cy, accent_word=None, accent_color=None,
     return out
 
 
-def render_caption(text, idx, cy, max_w, base_size, max_lines=2):
+def render_caption(text, idx, cy, max_w, base_size, max_lines=2, active=None):
+    """One caption image with the active (spoken) word in yellow and bigger."""
     tokens = text.split()
-    ai = accent_indices(tokens)
-    color = ACCENTS[idx % len(ACCENTS)]
-    return draw_block(text, base_size, max_w, cy, accent_words=ai, accent_color=color,
-                      max_lines=max_lines)
+    if active is None:
+        active = len(tokens) - 1
+    active = max(0, min(len(tokens) - 1, int(active)))
+    return draw_block(text, base_size, max_w, cy, max_lines=max_lines,
+                      active=active, accent_color=YELLOW)
 
 
 def build(clip, pngs, dur, src=None, out=None, pngs_root=None, crf=20, preset="medium"):
@@ -352,12 +402,15 @@ def main():
               "-show_entries", "format=duration", "-of", "csv=p=0", src]).decode().strip() or 30.0)
         caps = chunks_of(words, dur)
         pngs, events = [], []
-        for i, (a, b, text) in enumerate(caps):
+        for i, (a, b, text, slots) in enumerate(caps):
             shown = clean(text)
             if not shown:
                 continue
-            img = render_caption(shown, i, TEXT_CY, MAX_W, SIZE)
-            pngs.append((img, a, b, shown))
+            ntok = len(shown.split())
+            for ws, we, wi in slots:
+                img = render_caption(shown, i, TEXT_CY, MAX_W, SIZE,
+                                     active=min(wi, ntok - 1))
+                pngs.append((img, ws, we, shown))
             events.append((a, b, "CAP", shown, "%02d" % (i % len(ACCENTS))))
         ctx = CONTEXT.get(clip)
         if ctx:
