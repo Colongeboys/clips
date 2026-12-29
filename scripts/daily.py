@@ -832,9 +832,9 @@ def main():
     ap.add_argument("--count", type=int, default=100)
     ap.add_argument("--channels", default=os.path.join(ROOT, "channels.txt"))
     ap.add_argument("--max-videos", type=int, default=30)
-    ap.add_argument("--max-per-channel", type=int, default=3)
-    ap.add_argument("--max-source-minutes", type=float, default=480)
-    ap.add_argument("--max-video-minutes", type=float, default=40)
+    ap.add_argument("--max-per-channel", type=int, default=5)
+    ap.add_argument("--max-source-minutes", type=float, default=600)
+    ap.add_argument("--max-video-minutes", type=float, default=55)
     ap.add_argument("--max-age-days", type=int, default=30)
     ap.add_argument("--min-views", type=int, default=250000,
                     help="source videos need at least this many YouTube views (with --min-perf)")
