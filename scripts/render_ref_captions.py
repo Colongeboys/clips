@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Burn captions in the style of the reference short (@KCLIPS) into the clips.
+"""Burn captions in the style of the TikTok reference clips (N3on clips).
 
-Style (reference short + the style seen in the most viral Shorts):
-- bold heavy italic sans, uppercase, centered phrases of 1-3 words on 1-2 lines
-- white text with a thick black outline and soft shadow, like MrBeast/Impact captions
-- kinetic captions: the word being spoken pops bigger and turns bright yellow
-  (the 'Beast Mode' word-by-word highlight used by most viral clips)
+Style (reference 2, @streamergalaxy0 TikTok clip):
+- bold heavy condensed sans, upright, uppercase, centered phrases of 1-2 words
+- white text with a thick black outline and soft shadow
+- key word colored red, yellow or bright green (like the reference)
 - captions sit in the middle of the full-frame vertical video (no blur band)
-- no bottom context line, like the reference
+- no bottom context line
 
 Input:  ASR_DIR/<clip>.json (word timings), src/plain/<clip>.mp4
 Output: OUT_DIR/<clip>.mp4 (1080x1920) and OUT_DIR/subtitles.txt
@@ -33,7 +32,9 @@ def _find_font():
     if os.environ.get("CAP_FONT"):
         cands.append(os.environ["CAP_FONT"])
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    cands += [os.path.join(here, "fonts", "ArchivoBlack-Regular.ttf"),
+    cands += [os.path.join(here, "fonts", "Anton-Regular.ttf"),
+              os.path.join(here, "Anton-Regular.ttf"),
+              os.path.join(here, "fonts", "ArchivoBlack-Regular.ttf"),
               os.path.join(here, "ArchivoBlack-Regular.ttf"),
               os.path.expanduser("~/.local/share/fonts/ArchivoBlack-Regular.ttf"),
               "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -53,13 +54,16 @@ W, H = 1080, 1920
 TEXT_CY = 980         # center of the caption block (middle of the frame)
 CTX_CY = 1550         # center of the quoted context line (blurred bottom area)
 MAX_W = 900           # max line width in px
-SIZE = 96             # base font size, shrinks for long lines
-MIN_SIZE = 56
+SIZE = 140            # base font size, shrinks for long lines
+MIN_SIZE = 72
 CTX_SIZE = 52
-ITALIC = 0.17         # horizontal shear for the italic look
+ITALIC = 0.0          # upright, like the TikTok reference captions
 
 WHITE = (255, 255, 255)
-YELLOW = (255, 230, 0)   # active word highlight used by the most viral clips
+YELLOW = (245, 245, 0)   # bright yellow like the reference
+RED = (255, 0, 0)        # reference red emphasis
+GREEN = (57, 255, 20)    # reference green emphasis
+ACCENT_COLORS = [YELLOW, RED, GREEN]
 ACCENTS = [
     (255, 45, 145),    # pink
     (255, 225, 26),    # yellow
@@ -84,9 +88,9 @@ CONTEXT = {
 }
 
 # caption phrasing: 1-3 words per screen, like the most viral clips
-MAX_CHARS = 20
-MAX_WORDS = 3
-MAX_HOLD = 1.8
+MAX_CHARS = 16
+MAX_WORDS = 2
+MAX_HOLD = 1.4
 
 STOP = {"the", "a", "an", "to", "of", "in", "and", "is", "it", "i", "i'm", "at", "you",
         "that's", "it's", "for", "on", "my", "your", "he", "we", "was", "are", "do",
@@ -266,13 +270,15 @@ def layout(text, size, max_w, max_lines=2):
 
 def _italicize(img, shear=ITALIC):
     """Slant the layer to the right at the top, like italic caption fonts."""
+    if abs(shear) < 1e-6:
+        return img
     mid_y = H * 0.5
     return img.transform(img.size, Image.AFFINE,
                          (1, shear, -shear * mid_y, 0, 1, 0), resample=Image.BICUBIC)
 
 
 def draw_block(text, size, max_w, cy, accent_word=None, accent_color=None,
-               color=WHITE, max_lines=2, accent_words=None, italic=True, active=None):
+               color=WHITE, max_lines=2, accent_words=None, italic=False, active=None):
     """Draw centered lines with soft shadow. Return a full-frame RGBA image.
 
     active: token index drawn bigger and in accent_color (kinetic highlight).
@@ -346,13 +352,17 @@ def draw_block(text, size, max_w, cy, accent_word=None, accent_color=None,
 
 
 def render_caption(text, idx, cy, max_w, base_size, max_lines=2, active=None):
-    """One caption image with the active (spoken) word in yellow and bigger."""
+    """One caption image: white upright text, last key word colored like the reference."""
     tokens = text.split()
-    if active is None:
-        active = len(tokens) - 1
-    active = max(0, min(len(tokens) - 1, int(active)))
+    pick = len(tokens) - 1
+    for i in range(len(tokens) - 1, -1, -1):
+        core = re.sub(r"[^a-z0-9']", "", tokens[i].lower())
+        if core and core not in STOP:
+            pick = i
+            break
+    color = ACCENT_COLORS[idx % len(ACCENT_COLORS)]
     return draw_block(text, base_size, max_w, cy, max_lines=max_lines,
-                      active=active, accent_color=YELLOW)
+                      accent_words={pick}, accent_color=color, italic=False)
 
 
 def build(clip, pngs, dur, src=None, out=None, pngs_root=None, crf=20, preset="medium"):

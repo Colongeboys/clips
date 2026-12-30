@@ -777,20 +777,12 @@ def make_clip(job):
     pngs, events = [], []
     for i, cap in enumerate(caps):
         a, b, text = cap[0], cap[1], cap[2]
-        slots = cap[3] if len(cap) > 3 else []
         shown = rr.clean(text)
         if not shown:
             continue
-        ntok = max(1, len(shown.split()))
-        if not slots:
-            slots = [(a, b, ntok - 1)]
-        # word-by-word highlight: one caption image per spoken word
-        for ws, we, wi in slots:
-            if we - ws < 0.05:
-                continue
-            img = rr.render_caption(shown, i, rr.TEXT_CY, rr.MAX_W, rr.SIZE,
-                                    active=min(max(wi, 0), ntok - 1))
-            pngs.append((img, ws, we, shown))
+        # one static caption image per spoken phrase, key word colored
+        img = rr.render_caption(shown, i, rr.TEXT_CY, rr.MAX_W, rr.SIZE)
+        pngs.append((img, a, b, shown))
         events.append((a, b, "CAP", shown))
     pngs.sort(key=lambda x: x[1])
     out = os.path.join(job["out_dir"], job["file"])
