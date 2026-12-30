@@ -36,6 +36,7 @@ import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import tiktok
 
 FF = os.environ.get("FF") or os.path.join(os.path.expanduser("~"), "bin", "ffmpeg")
 if not os.path.exists(FF):
@@ -825,6 +826,29 @@ def cleanup_old(site, token, day):
         print("cleanup failed: %s" % e, flush=True)
 
 
+def load_tiktok_refresh_token(site, token):
+    """Read the (possibly rotated) TikTok refresh token from site storage, then env."""
+    try:
+        raw = api(site.rstrip("/") + "/api/tiktok-token", token, timeout=30)
+        obj = json.loads(raw)
+        if isinstance(obj, dict) and obj.get("refresh_token"):
+            return obj["refresh_token"]
+    except Exception:  # noqa: BLE001
+        pass
+    return os.environ.get("TIKTOK_REFRESH_TOKEN") or ""
+
+
+def save_tiktok_refresh_token(site, token, refresh_token):
+    """Persist a rotated TikTok refresh token to site storage."""
+    try:
+        api(site.rstrip("/") + "/api/tiktok-token", token,
+            data=json.dumps({"refresh_token": refresh_token}).encode(), method="POST",
+            headers={"content-type": "application/json"}, timeout=30)
+        print("TikTok: rotated refresh token saved to site storage.", flush=True)
+    except Exception as e:  # noqa: BLE001
+        print("TikTok: could not save rotated refresh token: %s" % e, flush=True)
+
+
 # ---------------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser()
@@ -860,6 +884,12 @@ def main():
     ap.add_argument("--site", default=os.environ.get("SITE_URL") or "https://clips-utt7cb.freebuff.site")
     ap.add_argument("--upload", dest="upload", action="store_true", default=None)
     ap.add_argument("--no-upload", dest="upload", action="store_false")
+    ap.add_argument("--tiktok", dest="tiktok", action="store_true", default=None,
+                    help="also post the top clips to TikTok")
+    ap.add_argument("--no-tiktok", dest="tiktok", action="store_false")
+    ap.add_argument("--tiktok-count", type=int, default=10, help="how many top clips to post to TikTok")
+    ap.add_argument("--tiktok-privacy", default=os.environ.get("TIKTOK_PRIVACY") or "PUBLIC_TO_EVERYONE",
+                    help="TikTok privacy level: PUBLIC_TO_EVERYONE, MUTUAL_FOLLOW_FRIENDS, FOLLOWER_OF_CREATOR, SELF_ONLY")
     args = ap.parse_args()
 
     token = os.environ.get("UPLOAD_TOKEN") or ""
@@ -867,6 +897,8 @@ def main():
         args.upload = bool(token)
     if args.upload and not token:
         sys.exit("--upload needs UPLOAD_TOKEN in the environment")
+    if args.tiktok is None:
+        args.tiktok = bool(os.environ.get("TIKTOK_CLIENT_KEY") and os.environ.get("TIKTOK_CLIENT_SECRET"))
     out_dir = args.out or os.path.join(ROOT, "daily", args.day)
     work = args.work
     asr_dir = os.path.join(work, "asr")
@@ -1097,6 +1129,64 @@ def main():
                 headers={"content-type": "application/json"}, timeout=60)
         except Exception as e:  # noqa: BLE001
             print("could not save seen list: %s" % e, flush=True)
+
+        # TikTok: post the top clips (best first) to TikTok too.
+        if args.tiktok:
+            ck = os.environ.get("TIKTOK_CLIENT_KEY") or ""
+            cs = os.environ.get("TIKTOK_CLIENT_SECRET") or ""
+            if not (ck and cs):
+                print("TikTok: TIKTOK_CLIENT_KEY/SECRET not set; skipping.", flush=True)
+            else:
+                refresh = load_tiktok_refresh_token(site, token)
+                if not refresh:
+                    print("TikTok: no refresh token available (set TIKTOK_REFRESH_TOKEN or seed via /api/tiktok-token); skipping.", flush=True)
+                else:
+                    try:
+                        tdata = tiktok.refresh_access_token(ck, cs, refresh)
+                        access = tdata["access_token"]
+                        new_refresh = tdata.get("refresh_token")
+                        if new_refresh and new_refresh != refresh:
+                            save_tiktok_refresh_token(site, token, new_refresh)
+                        # creator info (privacy options); best-effort
+                        try:
+                            ci = tiktok.creator_info(access)
+                            opts = ci.get("privacy_level_options") or []
+                            if args.tiktok_privacy not in opts and opts:
+                                print("TikTok: privacy %s not allowed; using %s" % (
+                                    args.tiktok_privacy, opts[0]), flush=True)
+                                args.tiktok_privacy = opts[0]
+                        except Exception as e:  # noqa: BLE001
+                            print("TikTok: creator_info failed: %s" % e, flush=True)
+                        n = min(args.tiktok_count, len(pub_clips))
+                        print("TikTok: posting %d clips (privacy %s)" % (n, args.tiktok_privacy), flush=True)
+                        ok_tt, fail_tt = 0, []
+                        for i in range(n):
+                            pc = pub_clips[i]
+                            fname = pc["file"]
+                            path = os.path.join(out_dir, fname)
+                            if not os.path.exists(path):
+                                print("TikTok: missing file %s" % fname, flush=True)
+                                fail_tt.append(fname)
+                                continue
+                            channel = pc.get("channel", "")
+                            handle = handle_slug(channel) if channel else ""
+                            hook = pc.get("hook") or ""
+                            title = hook
+                            if handle:
+                                title += " #%s" % handle
+                            title += " #shorts #viral #fyp"
+                            if len(title) > 2200:
+                                title = title[:2197] + "..."
+                            try:
+                                res = tiktok.post_clip(access, path, title, args.tiktok_privacy)
+                                ok_tt += 1
+                                print("TikTok posted %s -> %s" % (fname, res.get("publish_id")), flush=True)
+                            except Exception as e:  # noqa: BLE001
+                                fail_tt.append(fname)
+                                print("TikTok error %s: %s" % (fname, e), flush=True)
+                        print("TikTok: posted %d/%d (failed %d)" % (ok_tt, n, len(fail_tt)), flush=True)
+                    except Exception as e:  # noqa: BLE001
+                        print("TikTok: authentication or setup failed: %s" % e, flush=True)
         got_list = json.loads(api(site + "/api/clips", timeout=60))
         print("site now lists %s clips for %s" % (len(got_list.get("clips", [])), got_list.get("day")), flush=True)
 

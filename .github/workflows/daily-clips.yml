@@ -53,6 +53,10 @@ jobs:
           YT_PROXY: ${{ secrets.YT_PROXY }}
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
           SITE_URL: https://clips-utt7cb.freebuff.site
+          TIKTOK_CLIENT_KEY: ${{ secrets.TIKTOK_CLIENT_KEY }}
+          TIKTOK_CLIENT_SECRET: ${{ secrets.TIKTOK_CLIENT_SECRET }}
+          TIKTOK_REFRESH_TOKEN: ${{ secrets.TIKTOK_REFRESH_TOKEN }}
+          TIKTOK_PRIVACY: ${{ secrets.TIKTOK_PRIVACY }}
           COUNT: ${{ github.event.inputs.count || '100' }}
           MAX_VIDEOS: ${{ github.event.inputs.max_videos || '30' }}
           UPLOAD: ${{ github.event.inputs.upload || '1' }}
