@@ -1057,6 +1057,10 @@ def main():
                     help="also post the top clips to TikTok")
     ap.add_argument("--no-tiktok", dest="tiktok", action="store_false")
     ap.add_argument("--tiktok-count", type=int, default=10, help="how many top clips to post to TikTok")
+    ap.add_argument("--tiktok-mode", choices=["auto", "direct", "inbox"],
+                    default=os.environ.get("TIKTOK_MODE") or "auto",
+                    help="auto: direct post, or inbox draft if TikTok blocks public posting; "
+                         "direct: post publicly; inbox: send drafts to the TikTok inbox")
     ap.add_argument("--tiktok-privacy", default=os.environ.get("TIKTOK_PRIVACY") or "PUBLIC_TO_EVERYONE",
                     help="TikTok privacy level: PUBLIC_TO_EVERYONE, MUTUAL_FOLLOW_FRIENDS, FOLLOWER_OF_CREATOR, SELF_ONLY")
     args = ap.parse_args()
@@ -1327,7 +1331,9 @@ def main():
                         except Exception as e:  # noqa: BLE001
                             print("TikTok: creator_info failed: %s" % e, flush=True)
                         n = min(args.tiktok_count, len(pub_clips))
-                        print("TikTok: posting %d clips (privacy %s)" % (n, args.tiktok_privacy), flush=True)
+                        print("TikTok: posting %d clips (mode %s, privacy %s)" % (
+                            n, args.tiktok_mode, args.tiktok_privacy), flush=True)
+                        mode = args.tiktok_mode
                         ok_tt, fail_tt = 0, []
                         for i in range(n):
                             pc = pub_clips[i]
@@ -1347,9 +1353,22 @@ def main():
                             if len(title) > 2200:
                                 title = title[:2197] + "..."
                             try:
-                                res = tiktok.post_clip(access, path, title, args.tiktok_privacy)
+                                if mode == "inbox":
+                                    res = tiktok.post_clip_inbox(access, path)
+                                else:
+                                    try:
+                                        res = tiktok.post_clip(access, path, title, args.tiktok_privacy)
+                                    except Exception as e:  # noqa: BLE001
+                                        if mode == "auto" and "unaudited_client_can_only_post_to_private_accounts" in str(e):
+                                            print("TikTok: app is not audited, so public direct post is blocked; "
+                                                  "sending clips to the TikTok inbox as drafts instead.", flush=True)
+                                            mode = "inbox"
+                                            res = tiktok.post_clip_inbox(access, path)
+                                        else:
+                                            raise
                                 ok_tt += 1
-                                print("TikTok posted %s -> %s" % (fname, res.get("publish_id")), flush=True)
+                                kind = "inbox draft" if str(res.get("publish_id", "")).startswith("v_inbox") else "posted"
+                                print("TikTok %s %s -> %s" % (kind, fname, res.get("publish_id")), flush=True)
                             except Exception as e:  # noqa: BLE001
                                 fail_tt.append(fname)
                                 print("TikTok error %s: %s" % (fname, e), flush=True)

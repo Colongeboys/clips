@@ -14,6 +14,7 @@ import urllib.request
 TOKEN_URL = "https://open.tiktokapis.com/v2/oauth/token/"
 CREATOR_INFO_URL = "https://open.tiktokapis.com/v2/post/publish/creator_info/query/"
 INIT_URL = "https://open.tiktokapis.com/v2/post/publish/video/init/"
+INBOX_INIT_URL = "https://open.tiktokapis.com/v2/post/publish/inbox/video/init/"
 STATUS_URL = "https://open.tiktokapis.com/v2/post/publish/status/fetch/"
 
 
@@ -87,6 +88,44 @@ def init_video(access_token, title, privacy, video_size, chunk_size, total_chunk
     return data
 
 
+def init_inbox_video(access_token, video_size, chunk_size, total_chunks):
+    """Upload to inbox (draft). Inbox upload takes source_info only; the creator
+    sets the caption and privacy inside the TikTok app."""
+    body = {"source_info": {
+        "source": "FILE_UPLOAD",
+        "video_size": video_size,
+        "chunk_size": chunk_size,
+        "total_chunk_count": total_chunks,
+    }}
+    resp = _json_post(INBOX_INIT_URL, body, access_token)
+    data = _check(resp)
+    if not data.get("publish_id") or not data.get("upload_url"):
+        raise RuntimeError("TikTok inbox init returned no publish_id/upload_url: %s" % resp)
+    return data
+
+
+def _chunk_plan(size):
+    if size <= 64 * 1024 * 1024:
+        return size, 1
+    chunk_size = 10 * 1024 * 1024
+    return chunk_size, (size + chunk_size - 1) // chunk_size
+
+
+def _upload_file(path, upload_url, chunk_size, total_chunks):
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        offset = 0
+        idx = 0
+        while offset < size:
+            n = chunk_size if idx < total_chunks - 1 else size - offset
+            data = f.read(n)
+            if not data:
+                break
+            upload_chunk(upload_url, data, offset, size)
+            offset += len(data)
+            idx += 1
+
+
 def upload_chunk(upload_url, data, start, total):
     end = start + len(data) - 1
     req = urllib.request.Request(upload_url, data=data, method="PUT", headers={
@@ -107,36 +146,31 @@ def fetch_status(access_token, publish_id):
 
 def post_clip(access_token, path, title, privacy, poll_timeout=300):
     size = os.path.getsize(path)
-    if size <= 64 * 1024 * 1024:
-        chunk_size = size
-        total_chunks = 1
-    else:
-        chunk_size = 10 * 1024 * 1024
-        total_chunks = (size + chunk_size - 1) // chunk_size
+    chunk_size, total_chunks = _chunk_plan(size)
     init = init_video(access_token, title, privacy, size, chunk_size, total_chunks)
-    publish_id = init["publish_id"]
-    upload_url = init["upload_url"]
+    return _finish_upload(access_token, path, init["publish_id"], init["upload_url"],
+                          chunk_size, total_chunks, poll_timeout, terminal=("PUBLISH_COMPLETE",))
 
-    with open(path, "rb") as f:
-        offset = 0
-        idx = 0
-        while offset < size:
-            if idx < total_chunks - 1:
-                n = chunk_size
-            else:
-                n = size - offset
-            data = f.read(n)
-            if not data:
-                break
-            upload_chunk(upload_url, data, offset, size)
-            offset += len(data)
-            idx += 1
+
+def post_clip_inbox(access_token, path, poll_timeout=300):
+    """Send a clip to the creator's TikTok inbox as a draft. The creator posts it in TikTok."""
+    size = os.path.getsize(path)
+    chunk_size, total_chunks = _chunk_plan(size)
+    init = init_inbox_video(access_token, size, chunk_size, total_chunks)
+    return _finish_upload(access_token, path, init["publish_id"], init["upload_url"],
+                          chunk_size, total_chunks, poll_timeout,
+                          terminal=("SEND_TO_USER_INBOX", "PUBLISH_COMPLETE"))
+
+
+def _finish_upload(access_token, path, publish_id, upload_url, chunk_size, total_chunks,
+                   poll_timeout, terminal):
+    _upload_file(path, upload_url, chunk_size, total_chunks)
 
     deadline = time.time() + poll_timeout
     while time.time() < deadline:
         st = fetch_status(access_token, publish_id)
         status = st.get("status")
-        if status == "PUBLISH_COMPLETE":
+        if status in terminal:
             return {"publish_id": publish_id, "status": status}
         if status in ("FAILED", "PUBLISH_FAILED"):
             raise RuntimeError("TikTok publish failed: %s" % (st.get("fail_reason") or st))
