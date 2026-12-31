@@ -61,13 +61,20 @@ jobs:
           MAX_VIDEOS: ${{ github.event.inputs.max_videos || '30' }}
           UPLOAD: ${{ github.event.inputs.upload || '1' }}
         run: |
-          if [ "$UPLOAD" = "1" ]; then
-            python scripts/daily.py --count "$COUNT" --max-videos "$MAX_VIDEOS" --upload
-          else
-            python scripts/daily.py --count "$COUNT" --max-videos "$MAX_VIDEOS" --no-upload
-          fi
+          # Clips are delivered as a downloadable zip artifact (no site upload).
+          python scripts/daily.py --count "$COUNT" --max-videos "$MAX_VIDEOS" --no-upload
 
-      - name: Save list and captions
+      - name: Zip clips
+        if: always()
+        run: |
+          for d in daily/*/; do
+            [ -d "$d" ] || continue
+            day=$(basename "$d")
+            (cd "$d" && zip -q -r "../../clips_${day}.zip" *.mp4) || true
+          done
+          ls -lh clips_*.zip 2>/dev/null || true
+
+      - name: Save clips and metadata
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -76,5 +83,7 @@ jobs:
             daily/*/manifest.json
             daily/*/youtube_metadata.md
             daily/*/captions.txt
+            daily/**/*.mp4
+            clips_*.zip
           if-no-files-found: ignore
           retention-days: 14

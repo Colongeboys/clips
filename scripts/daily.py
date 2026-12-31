@@ -1119,7 +1119,7 @@ def main():
 
     # used videos from earlier days (the site stores the list)
     seen = {}
-    if args.upload:
+    if token:
         try:
             seen = json.loads(api(args.site.rstrip("/") + "/api/seen", timeout=30))
         except Exception as e:  # noqa: BLE001
@@ -1289,7 +1289,9 @@ def main():
         f.write("\n".join(md) + "\n")
     print("wrote %s (manifest, captions, youtube_metadata)" % out_dir, flush=True)
 
-    # 7. upload + publish
+    # 7. upload + publish (optional)
+    pub_clips = []
+    pub_moments = []
     if args.upload:
         site = args.site.rstrip("/")
         cleanup_old(site, token, args.day)
@@ -1340,80 +1342,93 @@ def main():
         except Exception as e:  # noqa: BLE001
             print("could not save seen list: %s" % e, flush=True)
 
-        # TikTok: post the top clips (best first) to TikTok too.
-        if args.tiktok:
-            ck = os.environ.get("TIKTOK_CLIENT_KEY") or ""
-            cs = os.environ.get("TIKTOK_CLIENT_SECRET") or ""
-            if not (ck and cs):
-                print("TikTok: TIKTOK_CLIENT_KEY/SECRET not set; skipping.", flush=True)
-            else:
-                refresh = load_tiktok_refresh_token(site, token)
-                if not refresh:
-                    print("TikTok: no refresh token available (set TIKTOK_REFRESH_TOKEN or seed via /api/tiktok-token); skipping.", flush=True)
-                else:
-                    try:
-                        tdata = tiktok.refresh_access_token(ck, cs, refresh)
-                        access = tdata["access_token"]
-                        new_refresh = tdata.get("refresh_token")
-                        if new_refresh and new_refresh != refresh:
-                            save_tiktok_refresh_token(site, token, new_refresh)
-                        # creator info (privacy options); best-effort
-                        try:
-                            ci = tiktok.creator_info(access)
-                            opts = ci.get("privacy_level_options") or []
-                            if args.tiktok_privacy not in opts and opts:
-                                print("TikTok: privacy %s not allowed; using %s" % (
-                                    args.tiktok_privacy, opts[0]), flush=True)
-                                args.tiktok_privacy = opts[0]
-                        except Exception as e:  # noqa: BLE001
-                            print("TikTok: creator_info failed: %s" % e, flush=True)
-                        n = min(args.tiktok_count, len(pub_clips))
-                        print("TikTok: posting %d clips (mode %s, privacy %s)" % (
-                            n, args.tiktok_mode, args.tiktok_privacy), flush=True)
-                        mode = args.tiktok_mode
-                        ok_tt, fail_tt = 0, []
-                        for i in range(n):
-                            pc = pub_clips[i]
-                            fname = pc["file"]
-                            path = os.path.join(out_dir, fname)
-                            if not os.path.exists(path):
-                                print("TikTok: missing file %s" % fname, flush=True)
-                                fail_tt.append(fname)
-                                continue
-                            channel = pc.get("channel", "")
-                            handle = handle_slug(channel) if channel else ""
-                            hook = pc.get("hook") or ""
-                            title = hook
-                            if handle:
-                                title += " #%s" % handle
-                            title += " #shorts #viral #fyp"
-                            if len(title) > 2200:
-                                title = title[:2197] + "..."
-                            try:
-                                if mode == "inbox":
-                                    res = tiktok.post_clip_inbox(access, path)
-                                else:
-                                    try:
-                                        res = tiktok.post_clip(access, path, title, args.tiktok_privacy)
-                                    except Exception as e:  # noqa: BLE001
-                                        if mode == "auto" and "unaudited_client_can_only_post_to_private_accounts" in str(e):
-                                            print("TikTok: app is not audited, so public direct post is blocked; "
-                                                  "sending clips to the TikTok inbox as drafts instead.", flush=True)
-                                            mode = "inbox"
-                                            res = tiktok.post_clip_inbox(access, path)
-                                        else:
-                                            raise
-                                ok_tt += 1
-                                kind = "inbox draft" if str(res.get("publish_id", "")).startswith("v_inbox") else "posted"
-                                print("TikTok %s %s -> %s" % (kind, fname, res.get("publish_id")), flush=True)
-                            except Exception as e:  # noqa: BLE001
-                                fail_tt.append(fname)
-                                print("TikTok error %s: %s" % (fname, e), flush=True)
-                        print("TikTok: posted %d/%d (failed %d)" % (ok_tt, n, len(fail_tt)), flush=True)
-                    except Exception as e:  # noqa: BLE001
-                        print("TikTok: authentication or setup failed: %s" % e, flush=True)
         got_list = json.loads(api(site + "/api/clips", timeout=60))
         print("site now lists %s clips for %s" % (len(got_list.get("clips", [])), got_list.get("day")), flush=True)
+
+    else:
+        # no site upload: use all rendered clips
+        for j, m in zip(render_jobs, moments):
+            item = dict(manifest["clips"][j["rank"] - 1])
+            item["rank"] = len(pub_clips) + 1
+            pub_clips.append(item)
+            pub_moments.append(m)
+        print("skipping site upload; %d clips available locally" % len(pub_clips), flush=True)
+
+    # TikTok: post the top clips (best first) to TikTok too.
+    if args.tiktok:
+        ck = os.environ.get("TIKTOK_CLIENT_KEY") or ""
+        cs = os.environ.get("TIKTOK_CLIENT_SECRET") or ""
+        if not (ck and cs):
+            print("TikTok: TIKTOK_CLIENT_KEY/SECRET not set; skipping.", flush=True)
+        else:
+            if args.upload and token:
+                refresh = load_tiktok_refresh_token(site, token)
+            else:
+                refresh = os.environ.get("TIKTOK_REFRESH_TOKEN") or ""
+            if not refresh:
+                print("TikTok: no refresh token available (set TIKTOK_REFRESH_TOKEN or seed via /api/tiktok-token); skipping.", flush=True)
+            else:
+                try:
+                    tdata = tiktok.refresh_access_token(ck, cs, refresh)
+                    access = tdata["access_token"]
+                    new_refresh = tdata.get("refresh_token")
+                    if new_refresh and new_refresh != refresh and args.upload and token:
+                        save_tiktok_refresh_token(site, token, new_refresh)
+                    # creator info (privacy options); best-effort
+                    try:
+                        ci = tiktok.creator_info(access)
+                        opts = ci.get("privacy_level_options") or []
+                        if args.tiktok_privacy not in opts and opts:
+                            print("TikTok: privacy %s not allowed; using %s" % (
+                                args.tiktok_privacy, opts[0]), flush=True)
+                            args.tiktok_privacy = opts[0]
+                    except Exception as e:  # noqa: BLE001
+                        print("TikTok: creator_info failed: %s" % e, flush=True)
+                    n = min(args.tiktok_count, len(pub_clips))
+                    print("TikTok: posting %d clips (mode %s, privacy %s)" % (
+                        n, args.tiktok_mode, args.tiktok_privacy), flush=True)
+                    mode = args.tiktok_mode
+                    ok_tt, fail_tt = 0, []
+                    for i in range(n):
+                        pc = pub_clips[i]
+                        fname = pc["file"]
+                        path = os.path.join(out_dir, fname)
+                        if not os.path.exists(path):
+                            print("TikTok: missing file %s" % fname, flush=True)
+                            fail_tt.append(fname)
+                            continue
+                        channel = pc.get("channel", "")
+                        handle = handle_slug(channel) if channel else ""
+                        hook = pc.get("hook") or ""
+                        title = hook
+                        if handle:
+                            title += " #%s" % handle
+                        title += " #shorts #viral #fyp"
+                        if len(title) > 2200:
+                            title = title[:2197] + "..."
+                        try:
+                            if mode == "inbox":
+                                res = tiktok.post_clip_inbox(access, path)
+                            else:
+                                try:
+                                    res = tiktok.post_clip(access, path, title, args.tiktok_privacy)
+                                except Exception as e:  # noqa: BLE001
+                                    if mode == "auto" and "unaudited_client_can_only_post_to_private_accounts" in str(e):
+                                        print("TikTok: app is not audited, so public direct post is blocked; "
+                                              "sending clips to the TikTok inbox as drafts instead.", flush=True)
+                                        mode = "inbox"
+                                        res = tiktok.post_clip_inbox(access, path)
+                                    else:
+                                        raise
+                            ok_tt += 1
+                            kind = "inbox draft" if str(res.get("publish_id", "")).startswith("v_inbox") else "posted"
+                            print("TikTok %s %s -> %s" % (kind, fname, res.get("publish_id")), flush=True)
+                        except Exception as e:  # noqa: BLE001
+                            fail_tt.append(fname)
+                            print("TikTok error %s: %s" % (fname, e), flush=True)
+                    print("TikTok: posted %d/%d (failed %d)" % (ok_tt, n, len(fail_tt)), flush=True)
+                except Exception as e:  # noqa: BLE001
+                    print("TikTok: authentication or setup failed: %s" % e, flush=True)
 
     print("done in %ds" % (time.time() - t0), flush=True)
 
