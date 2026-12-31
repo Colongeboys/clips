@@ -136,6 +136,29 @@ def flat_videos(handle, limit=30):
     return out
 
 
+def flat_streams(handle, limit=30):
+    """Recent past live streams of a channel with duration: id -> duration (s)."""
+    cmd = [YTDLP, "--flat-playlist", "--no-warnings", "--socket-timeout", "20",
+           "--js-runtimes", "node",
+           "--playlist-end", str(limit), "--print", "%(id)s|%(duration)s",
+           "https://www.youtube.com/" + handle + "/streams"]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return {}
+    out = {}
+    for line in p.stdout.splitlines():
+        parts = line.strip().split("|")
+        if len(parts) != 2 or not parts[0]:
+            continue
+        try:
+            dur = float(parts[1])
+        except ValueError:
+            continue
+        out[parts[0]] = dur
+    return out
+
+
 def discover(args, seen):
     today = datetime.date.fromisoformat(args.day)
     oldest = today - datetime.timedelta(days=args.max_age_days)
@@ -146,6 +169,14 @@ def discover(args, seen):
         try:
             feed = rss_videos(ch["id"]) if ch["id"] else []
             durs = flat_videos(ch["handle"])
+            stream_ids = set()
+            # streamers also have a "streams" tab with past live streams
+            try:
+                for sid, sdur in flat_streams(ch["handle"]).items():
+                    durs[sid] = sdur
+                    stream_ids.add(sid)
+            except Exception:  # noqa: BLE001
+                pass
         except Exception as e:  # noqa: BLE001
             print("discover %s failed: %s" % (ch["handle"], e), flush=True)
             return ch["handle"], []
@@ -159,7 +190,9 @@ def discover(args, seen):
             if v["shorts"] or v["id"] not in durs:
                 continue
             dur = durs[v["id"]]
-            if dur < 240 or dur > args.max_video_minutes * 60:
+            is_stream = v["id"] in stream_ids
+            max_dur = (args.max_stream_minutes if is_stream else args.max_video_minutes) * 60
+            if dur < 240 or dur > max_dur:
                 continue
             try:
                 pub = datetime.date.fromisoformat(v["published"])
@@ -171,7 +204,8 @@ def discover(args, seen):
                 continue
             rows.append(dict(v, handle=ch["handle"], duration=dur, date=pub,
                              perf=round(v["views"] / float(med or 1), 2),
-                             seen=v["id"] in seen, seen_day=seen.get(v["id"], "")))
+                             seen=v["id"] in seen, seen_day=seen.get(v["id"], ""),
+                             stream=is_stream))
         return ch["handle"], rows
 
     with ThreadPoolExecutor(max_workers=6) as ex:
@@ -206,9 +240,10 @@ def discover(args, seen):
         if not added:
             break
     for v in picked:
-        print("source: %s  %s  %s  %d:%02d  views %d  (%.1fx channel median)  %s" % (
+        kind = "STREAM" if v.get("stream") else "video"
+        print("source: %s  %s  %s  %d:%02d  views %d  (%.1fx channel median)  [%s]  %s" % (
             v["handle"], v["id"], v["published"], int(v["duration"]) // 60,
-            int(v["duration"]) % 60, v.get("views", 0), v.get("perf", 0), v["title"]), flush=True)
+            int(v["duration"]) % 60, v.get("views", 0), v.get("perf", 0), kind, v["title"]), flush=True)
     return picked, sum(v["duration"] for v in picked)
 
 
@@ -1028,6 +1063,8 @@ def main():
     ap.add_argument("--max-per-channel", type=int, default=5)
     ap.add_argument("--max-source-minutes", type=float, default=480)
     ap.add_argument("--max-video-minutes", type=float, default=55)
+    ap.add_argument("--max-stream-minutes", type=float, default=180,
+                    help="past live streams may be this long (minutes); longer streams are skipped")
     ap.add_argument("--max-age-days", type=int, default=30)
     ap.add_argument("--min-views", type=int, default=250000,
                     help="source videos need at least this many YouTube views (with --min-perf)")

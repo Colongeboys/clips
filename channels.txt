@@ -1,5 +1,5 @@
 # Source channels for the daily clips. One per line:  @handle  CHANNEL_ID
-# The daily job takes the newest long videos from these channels.
+# The daily job takes the newest long videos (and past live streams) from these channels.
 @MrBeast   UCX6OQ3DkcsbYNE6H8uQQuVA
 @IShowSpeed UCWsDFcIhY2DBi3GB5uykGXA
 @N3on      UCsiqlKIUDHZJVG4smMvhF4w
