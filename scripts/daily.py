@@ -579,12 +579,25 @@ def pick_moments(scans, videos, args):
         per_video.append((v, cands))
     print("replay graph available for %d/%d sources" % (n_heat, len(scans)), flush=True)
 
+    face_cache = {}
+
+    def face_ok(v, c):
+        """A clip needs a visible face, like the reference clips."""
+        key = (v["id"], c["start"], c["end"])
+        if key not in face_cache:
+            path = v.get("path")
+            span = max(0.5, (c["end"] - c["start"]) / 4.0)
+            face_cache[key] = bool(path and face_track(path, c["start"], c["end"], step=span))
+        return face_cache[key]
+
     def build(floor):
         all_c = []
         for v, cands in per_video:
             chosen, seen_text = [], set()
             for c in cands:
                 if c["replay"] < floor:
+                    continue
+                if not face_ok(v, c):
                     continue
                 key = re.sub(r"[^a-z0-9]+", " ", c["text"].lower()).strip()
                 if key in seen_text:
@@ -626,6 +639,168 @@ def pick_moments(scans, videos, args):
         len(all_c), len(out), len({c["id"] for c in out}), floor,
         ", ".join("%s %d" % kv for kv in sorted(per_ch.items()))), flush=True)
     return out
+
+
+# ------------------------------------------------------------- smart framing
+FACE_MODEL = os.environ.get("FACE_MODEL") or os.path.join(
+    ROOT, "models", "face_detection_yunet_2023mar.onnx")
+_FACE_DET = None
+
+
+def _face_detector():
+    global _FACE_DET
+    if _FACE_DET is None:
+        try:
+            import cv2
+            if not os.path.exists(FACE_MODEL):
+                _FACE_DET = False
+            else:
+                _FACE_DET = cv2.FaceDetectorYN.create(FACE_MODEL, "", (640, 360), 0.6, 0.3, 5000)
+        except Exception:  # noqa: BLE001
+            _FACE_DET = False
+    return _FACE_DET or None
+
+
+def detect_faces(frame):
+    """Faces in a BGR frame: list of (x, y, w, h)."""
+    import cv2
+    det = _face_detector()
+    if det is None:
+        return []
+    h, w = frame.shape[:2]
+    scale = min(1.0, 960.0 / max(w, h))
+    im = cv2.resize(frame, (int(w * scale), int(h * scale))) if scale < 1.0 else frame
+    try:
+        det.setInputSize((im.shape[1], im.shape[0]))
+        _, faces = det.detect(im)
+    except Exception:  # noqa: BLE001
+        return []
+    if faces is None:
+        return []
+    boxes = []
+    for f in faces:
+        x, y, fw, fh = [float(v) / scale for v in f[:4]]
+        boxes.append((int(x), int(y), int(fw), int(fh)))
+    return boxes
+
+
+def face_track(path, start, end, step=0.5):
+    """Follow the face(s) from start to end. None if a face is not visible most of the time."""
+    import cv2
+    cap = cv2.VideoCapture(path)
+    if not cap.isOpened():
+        return None
+    try:
+        W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        if W <= 0 or H <= 0:
+            return None
+        dur = max(0.0, end - start)
+        samples = []
+        t = 0.0
+        while t <= dur + 1e-6:
+            cap.set(cv2.CAP_PROP_POS_MSEC, (start + t) * 1000.0)
+            ok, frame = cap.read()
+            if not ok:
+                break
+            boxes = detect_faces(frame)
+            if boxes:
+                boxes.sort(key=lambda b: -(b[2] * b[3]))
+                big = boxes[0]
+                keep = [b for b in boxes if b[2] * b[3] >= 0.25 * big[2] * big[3]]
+                # if the faces are far apart (e.g. a podcast table), follow the biggest one
+                cxs = [b[0] + b[2] / 2.0 for b in keep]
+                if max(cxs) - min(cxs) > 0.45 * H:
+                    keep = [big]
+                wt = sum(b[2] * b[3] for b in keep)
+                cx = sum((b[0] + b[2] / 2.0) * b[2] * b[3] for b in keep) / wt
+                cy = sum((b[1] + b[3] / 2.0) * b[2] * b[3] for b in keep) / wt
+                samples.append((round(t, 2), cx, cy, max(b[3] for b in keep)))
+            else:
+                samples.append((round(t, 2), None, None, None))
+            t += step
+    finally:
+        cap.release()
+    valid = [s for s in samples if s[1] is not None]
+    if len(valid) < max(2, (len(samples) + 1) // 2):
+        return None
+    return {"W": W, "H": H, "samples": samples}
+
+
+def framing(track, dur):
+    """Crop box that follows the face(s), like the reference clips (face fills the frame)."""
+    W, H, samples = track["W"], track["H"], [list(s) for s in track["samples"]]
+    n = len(samples)
+    known = [i for i in range(n) if samples[i][1] is not None]
+    for i in range(n):
+        if samples[i][1] is not None:
+            continue
+        prev = max([k for k in known if k < i], default=None)
+        nxt = min([k for k in known if k > i], default=None)
+        if prev is None:
+            src = samples[nxt]
+        elif nxt is None:
+            src = samples[prev]
+        else:
+            a, b = samples[prev], samples[nxt]
+            u = (i - prev) / float(nxt - prev)
+            src = [samples[i][0]] + [a[k] + (b[k] - a[k]) * u for k in (1, 2, 3)]
+        samples[i] = [samples[i][0], src[1], src[2], src[3]]
+    # smooth the path a little so the crop glides instead of jumping
+    pts = []
+    for i in range(n):
+        lo, hi = max(0, i - 1), min(n, i + 2)
+        seg = samples[lo:hi]
+        pts.append([samples[i][0],
+                    sum(s[1] for s in seg) / len(seg),
+                    sum(s[2] for s in seg) / len(seg),
+                    sum(s[3] for s in seg) / len(seg)])
+    fhs = sorted(p[3] for p in pts)
+    fh = fhs[len(fhs) // 2]
+    ch = max(480, min(H, int(fh * 4.5)))
+    ch -= ch % 2
+    cw = int(round(ch * 9.0 / 16.0))
+    cw -= cw % 2
+    cw = max(2, min(cw, W - W % 2))
+    kx, ky = [], []
+    for t, cx, cy, _ in pts:
+        x0 = min(max(0.0, cx - cw / 2.0), max(0.0, W - cw))
+        y0 = min(max(0.0, cy - ch * 0.42), max(0.0, H - ch))
+        kx.append((t, x0))
+        ky.append((t, y0))
+    return cw, ch, kx, ky
+
+
+def _piecewise(kp):
+    """ffmpeg expression for a linear path through key points (t, value)."""
+    expr = "%d" % int(round(kp[-1][1]))
+    for i in range(len(kp) - 2, -1, -1):
+        t0, v0 = kp[i]
+        t1, v1 = kp[i + 1]
+        dt = max(0.01, t1 - t0)
+        seg = "%d+(%d)*(t-%.2f)/%.2f" % (int(round(v0)), int(round(v1 - v0)), t0, dt)
+        expr = "if(lt(t,%.2f),%s,%s)" % (t1, seg, expr)
+    return expr
+
+
+def smart_crop_filter(src, start, end):
+    """9:16 vertical filter that follows the face(s). None when the source is not landscape."""
+    try:
+        probe = subprocess.run([FP, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                "stream=width,height", "-of", "csv=p=0", src],
+                               capture_output=True, text=True)
+        parts = (probe.stdout.strip().splitlines() or [""])[0].split(",")
+        sw, sh = int(parts[0]), int(parts[1])
+    except Exception:  # noqa: BLE001
+        return None
+    if sw <= sh:
+        return None
+    track = face_track(src, start, end)
+    if not track:
+        return None
+    cw, ch, kx, ky = framing(track, end - start)
+    return ("[0:v]crop=%d:%d:x='%s':y='%s',scale=1080:1920:flags=lanczos,format=yuv420p[v]"
+            % (cw, ch, _piecewise(kx), _piecewise(ky)))
 
 
 # ------------------------------------------------------------------ rendering
@@ -743,14 +918,16 @@ def make_clip(job):
     os.makedirs(plain_dir, exist_ok=True)
     plain = os.path.join(plain_dir, job["key"] + ".mp4")
     if not os.path.exists(plain):
+        vf = smart_crop_filter(src, start, end)
+        if not vf:
+            vf = ("[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
+                  "crop=1080:1920,format=yuv420p[v]")
         subprocess.run(
             [FF, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
              "-ss", "%.3f" % start, "-t", "%.3f" % dur, "-i", src,
-             "-filter_complex",
-             "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
-             "crop=1080:1920,format=yuv420p[v]",
+             "-filter_complex", vf,
              "-map", "[v]", "-map", "0:a?",
-             "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-r", "30",
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-r", "30",
              "-c:a", "aac", "-b:a", "128k", "-ar", "48000",
              "-movflags", "+faststart", plain], check=True)
 
@@ -787,7 +964,7 @@ def make_clip(job):
     pngs.sort(key=lambda x: x[1])
     out = os.path.join(job["out_dir"], job["file"])
     rr.build(job["key"], pngs, dur, src=plain, out=out, pngs_root=job["png_root"],
-             crf=job.get("crf", 22), preset=job.get("preset", "medium"))
+             crf=job.get("crf", 20), preset=job.get("preset", "medium"))
     return {"key": job["key"], "file": job["file"], "events": events, "caps": len(caps)}
 
 
@@ -867,7 +1044,7 @@ def main():
     ap.add_argument("--max-len", type=float, default=28.5)
     ap.add_argument("--model", default=os.environ.get("ASR_MODEL", "small.en"))
     ap.add_argument("--jobs", type=int, default=4)
-    ap.add_argument("--crf", type=int, default=22, help="x264 quality: higher = smaller file")
+    ap.add_argument("--crf", type=int, default=20, help="x264 quality: higher = smaller file")
     ap.add_argument("--preset", default="medium", help="x264 speed preset (slower = smaller file at the same quality)")
     ap.add_argument("--music-gain", type=float, default=MUSIC_GAIN,
                     help="background music level under the voice (0.14 = about -17 dB)")
